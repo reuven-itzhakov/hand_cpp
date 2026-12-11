@@ -1,0 +1,124 @@
+#include "HandTracker.hpp"
+#include "Max7219.hpp"
+#include "SignalHandler.hpp"
+#include <sched.h>
+#include <chrono>
+#include <iostream>
+#include <thread>
+
+namespace {
+// Reduced capture resolution lowers USB UVC bandwidth and YUYV-to-BGR CPU cost
+// without degrading inference accuracy (models operate at 192x192 and 224x224)
+constexpr int kCaptureWidth = 320;
+constexpr int kCaptureHeight = 240;
+} // namespace
+
+/**
+ * @brief Entry point for the Raspberry Pi hand-tracking and 7-segment SPI display pipeline.
+ *
+ * @par Architecture & Lifecycle Order:
+ * 1. Constructs `SignalHandler` first so `SIGINT`/`SIGTERM` interception outlives all hardware handles.
+ * 2. Initializes `HandTracker` (TFLite palm + landmark models, 4 threads) and `Max7219` (`/dev/spidev0.0`).
+ * 3. Opens `/dev/video0` via V4L2 in `320x240` `YUYV` mode and loops until signal termination.
+ * 4. Measures per-frame capture + inference latency, debounces display/console updates via `last_state`,
+ *    and exits cleanly via RAII teardown (`~VideoCapture`, `~Max7219`, `~SignalHandler`).
+ *
+ * @return `0` on graceful signal-driven termination, `1` if camera open fails or a fatal exception is thrown.
+ *
+ * @pre Working directory contains `"hand_detector.tflite"` and `"hand_landmarks_detector.tflite"`;
+ *      `/dev/video0` and `/dev/spidev0.0` are accessible to the calling user.
+ * @post All hardware devices are released and MAX7219 LEDs are blanked/shut down prior to process exit.
+ */
+int main() {
+    try {
+        cpu_set_t cpuset;
+        CPU_ZERO(&cpuset);
+        CPU_SET(3, &cpuset);
+        if (sched_setaffinity(0, sizeof(cpu_set_t), &cpuset) != 0) {
+            std::cerr << "Warning: Failed to set CPU affinity\n";
+        }
+
+        // Install POSIX SIGINT/SIGTERM handlers first so destruction restores them last (LIFO RAII order)
+        SignalHandler signal_handler;
+
+        // Load TFLite models from CWD (thresholds: 0.65 palm detection, 0.50 landmark tracking, 4 CPU threads)
+        HandTracker tracker("hand_detector.tflite", "hand_landmarks_detector.tflite", 0.65f, 0.50f, 1);
+        // Open SPI display at 1 MHz and show '-' idle indicator before camera stream starts
+        Max7219 display("/dev/spidev0.0", 1000000);
+        display.showDash();
+
+        // Open /dev/video0 explicitly through Linux V4L2 backend to ensure deterministic UVC negotiation
+        cv::VideoCapture cap(0, cv::CAP_V4L2);
+        cap.set(cv::CAP_PROP_FRAME_WIDTH, kCaptureWidth);
+        cap.set(cv::CAP_PROP_FRAME_HEIGHT, kCaptureHeight);
+        // Request uncompressed YUYV (4:2:2) to avoid MJPEG decoding overhead on embedded CPU
+        cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('Y', 'U', 'Y', 'V'));
+
+        if (!cap.isOpened()) {
+            std::cerr << "CRITICAL ERROR: OpenCV cannot open /dev/video0\n";
+            return 1;
+        }
+
+        std::cout << "Starting C++ camera detection (" << kCaptureWidth << "x" << kCaptureHeight
+                  << ") + MAX7219 SPI display... (Press Ctrl+C to exit)\n";
+
+        cv::Mat frame;
+        HandResult result;
+        // Debounce state across frames: -2 = initial startup, -1 = no hand, 0..5 = raised fingers
+        int last_state = -2;
+
+        while (signal_handler.shouldRun()) {
+            // Use monotonic steady_clock so system wall-clock/NTP adjustments do not skew latency
+            auto frame_start = std::chrono::steady_clock::now();
+
+            // Blocking V4L2 read returns false/empty either on camera error or EINTR from SignalHandler
+            if (!cap.read(frame) || frame.empty()) {
+                // Exit immediately without logging an error or sleeping if interrupted by SIGINT/SIGTERM
+                if (!signal_handler.shouldRun()) {
+                    break;
+                }
+                std::cerr << "ERROR: Empty frame received from camera! Retrying...\n";
+                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+                continue;
+            }
+
+            // Run two-stage palm detection / ROI landmark tracking on the captured BGR frame
+            bool detected = tracker.process(frame, result);
+
+            // Compute capture + inference duration in ms and instantaneous throughput in FPS (guard 0-div)
+            auto frame_end = std::chrono::steady_clock::now();
+            double latency_ms = std::chrono::duration<double, std::milli>(frame_end - frame_start).count();
+            double fps = (latency_ms > 0.0) ? (1000.0 / latency_ms) : 0.0;
+
+            if (detected) {
+                // Update SPI display and console only on state transitions to avoid redundant SPI I/O
+                if (result.raised_fingers != last_state) {
+                    std::cout << "Hand: " << result.hand_type
+                              << " | Number of raised fingers: " << result.raised_fingers
+                              << " | Latency: " << static_cast<int>(latency_ms) << " ms"
+                              << " (" << static_cast<int>(fps) << " FPS)\n";
+                    display.showDigit(result.raised_fingers);
+                    last_state = result.raised_fingers;
+                }
+            } else {
+                // Transition from active hand (or startup) to no-hand state: show '-' once
+                if (last_state != -1) {
+                    std::cout << "No hand detected"
+                              << " | Latency: " << static_cast<int>(latency_ms) << " ms"
+                              << " (" << static_cast<int>(fps) << " FPS)\n";
+                    display.showDash();
+                    last_state = -1;
+                }
+            }
+        }
+
+        std::cout << "\nTerminating gracefully (Signal " << signal_handler.receivedSignal() << ")...\n";
+        // Release V4L2 device explicitly before display/signal RAII destructors run
+        cap.release();
+    } catch (const std::exception& ex) {
+        std::cerr << "Fatal exception: " << ex.what() << "\n";
+        return 1;
+    }
+
+    return 0;
+}

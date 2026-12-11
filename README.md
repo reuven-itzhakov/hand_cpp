@@ -1,0 +1,10 @@
+VCC -> PIN#4
+
+GND -> PIN#9
+
+DIN -> PIN#19
+
+CS -> PIN#24
+
+CLK -> PIN#23
+

@@ -1,0 +1,2 @@
+cmake -DCMAKE_TOOLCHAIN_FILE=~/reuvenTemp/rpi-buildroot-2026.08/output/host/share/buildroot/toolchainfile.cmake ..
+make -j$(nproc)
