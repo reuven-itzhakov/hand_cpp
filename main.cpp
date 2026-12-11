@@ -64,8 +64,10 @@ int main() {
 
         cv::Mat frame;
         HandResult result;
-        // Debounce state across frames: -2 = initial startup, -1 = no hand, 0..5 = raised fingers
-        int last_state = -2;
+        int displayed_state = -2;   // המצב שמוצג כרגע על ה-MAX7219
+        int candidate_state = -2;   // המצב שנמדד בפריים הנוכחי
+        int stable_frames = 0;      // מונה פריימים רצופים עם אותו מצב
+        constexpr int kDebounceFrames = 3;
 
         while (signal_handler.shouldRun()) {
             // Use monotonic steady_clock so system wall-clock/NTP adjustments do not skew latency
@@ -84,30 +86,33 @@ int main() {
 
             // Run two-stage palm detection / ROI landmark tracking on the captured BGR frame
             bool detected = tracker.process(frame, result);
+            int current_state = detected ? result.raised_fingers : -1;
 
             // Compute capture + inference duration in ms and instantaneous throughput in FPS (guard 0-div)
             auto frame_end = std::chrono::steady_clock::now();
             double latency_ms = std::chrono::duration<double, std::milli>(frame_end - frame_start).count();
             double fps = (latency_ms > 0.0) ? (1000.0 / latency_ms) : 0.0;
 
-            if (detected) {
-                // Update SPI display and console only on state transitions to avoid redundant SPI I/O
-                if (result.raised_fingers != last_state) {
+            if (current_state == candidate_state) {
+                stable_frames++;
+            } else {
+                candidate_state = current_state;
+                stable_frames = 1;
+            }
+
+            if (stable_frames >= kDebounceFrames && candidate_state != displayed_state) {
+                displayed_state = candidate_state;
+                if (displayed_state >= 0) {
                     std::cout << "Hand: " << result.hand_type
-                              << " | Number of raised fingers: " << result.raised_fingers
+                              << " | Number of raised fingers: " << displayed_state
                               << " | Latency: " << static_cast<int>(latency_ms) << " ms"
                               << " (" << static_cast<int>(fps) << " FPS)\n";
-                    display.showDigit(result.raised_fingers);
-                    last_state = result.raised_fingers;
-                }
-            } else {
-                // Transition from active hand (or startup) to no-hand state: show '-' once
-                if (last_state != -1) {
+                    display.showDigit(displayed_state);
+                } else {
                     std::cout << "No hand detected"
                               << " | Latency: " << static_cast<int>(latency_ms) << " ms"
                               << " (" << static_cast<int>(fps) << " FPS)\n";
                     display.showDash();
-                    last_state = -1;
                 }
             }
         }
