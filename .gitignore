@@ -1,5 +1,5 @@
-./build/CMAkeFiles/
-./build/cmake_install.cmake
-./build/CMakeCache.txt
-./build/hand_detection
-./build/Makefile
+build/CMakeFiles/
+build/cmake_install.cmake
+build/CMakeCache.txt
+build/hand_detection
+build/Makefile
