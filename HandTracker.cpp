@@ -585,66 +585,76 @@ bool HandTracker::predictLandmarks(const cv::Mat& rgb_frame, const Roi& roi,
  * @note Heuristic limitation: assumes an upright, non-mirrored view; rotating the hand 180 deg
  *       or flipping between palm and dorsum reverses the horizontal/vertical comparisons.
  */
-// int HandTracker::countFingers(const std::vector<cv::Point>& lms, std::string& out_hand_type) const {
-//     // Matches the original Python reference logic: compare index MCP (5) X vs. pinky MCP (17) X
-//     if (lms[5].x > lms[17].x) {
-//         out_hand_type = "Right";
-//     } else {
-//         out_hand_type = "Left";
-//     }
+int HandTracker::countFingers(const std::vector<cv::Point>& lms,
+                              std::string& out_hand_type,
+                              std::string& out_mask) const {
+    out_mask = "00000";
 
-//     int count = 0;
+    // ציר אורך מקומי של כף היד: משורש כף היד (0) למרכז מפרקי 5, 9, 13
+    float palm_top_x = (lms[5].x + lms[9].x + lms[13].x) / 3.0f;
+    float palm_top_y = (lms[5].y + lms[9].y + lms[13].y) / 3.0f;
+    float ax = palm_top_x - static_cast<float>(lms[0].x);
+    float ay = palm_top_y - static_cast<float>(lms[0].y);
+    float axis_len = std::hypot(ax, ay);
 
-//     // Horizontal thumb extension check (landmark 3: IP, landmark 4: thumb tip) based on handedness
-//     if (out_hand_type == "Right") {
-//         if (lms[4].x > lms[3].x) count++;
-//     } else {
-//         if (lms[4].x < lms[3].x) count++;
-//     }
+    float palm_dx = static_cast<float>(lms[5].x - lms[17].x);
+    float palm_dy = static_cast<float>(lms[5].y - lms[17].y);
+    float palm_w = std::hypot(palm_dx, palm_dy);
 
-//     // Vertical extension check for the other 4 fingers: index (6,8), middle (10,12), ring (14,16), pinky (18,20)
-//     const int pip_indices[4] = {6, 10, 14, 18};
-//     const int tip_indices[4] = {8, 12, 16, 20};
-
-//     for (int i = 0; i < 4; ++i) {
-//         // In image coordinates Y increases downward, so a raised fingertip satisfies y_tip <= y_pip
-//         if (lms[pip_indices[i]].y >= lms[tip_indices[i]].y) {
-//             count++;
-//         }
-//     }
-
-//     return count;
-// }
-int HandTracker::countFingers(const std::vector<cv::Point>& lms, std::string& out_hand_type) const {
-    if (lms[5].x > lms[17].x) {
-        out_hand_type = "Right";
-    } else {
+    if (axis_len < 1e-4f || palm_w < 1e-4f) {
         out_hand_type = "Left";
+        return 0;
     }
+
+    // וקטור יחידה כלפי מעלה לאורך כף היד
+    float ux = ax / axis_len;
+    float uy = ay / axis_len;
+
+    // זיהוי יד ימין/שמאל עמיד לסיבוב דו-ממדי באמצעות מכפלה וקטורית (v5 x v17)
+    float v5x = static_cast<float>(lms[5].x - lms[0].x);
+    float v5y = static_cast<float>(lms[5].y - lms[0].y);
+    float v17x = static_cast<float>(lms[17].x - lms[0].x);
+    float v17y = static_cast<float>(lms[17].y - lms[0].y);
+    float cross = v5x * v17y - v5y * v17x;
+    bool is_right = (cross < 0.0f);
+    out_hand_type = is_right ? "Right" : "Left";
+
+    // וקטור יחידה ניצב המצביע מצד הזרת החוצה לכיוון האגודל
+    float px = is_right ? -uy : uy;
+    float py = is_right ? ux : -ux;
 
     int count = 0;
 
-    int palm_width = std::abs(lms[5].x - lms[17].x);
-    int thumb_margin = std::max(4, static_cast<int>(palm_width * 0.18f));
+    // בדיקת אגודל: היטל מקומי החוצה + מרחק אוקלידי גדול יותר מבסיס הזרת (17)
+    float thumb_out = static_cast<float>(lms[4].x - lms[3].x) * px +
+                      static_cast<float>(lms[4].y - lms[3].y) * py;
+    float thumb_margin = std::max(4.0f, palm_w * 0.15f);
 
-    if (out_hand_type == "Right") {
-        if (lms[4].x > lms[3].x + thumb_margin) count++;
-    } else {
-        if (lms[4].x < lms[3].x - thumb_margin) count++;
+    float d4_17 = std::hypot(static_cast<float>(lms[4].x - lms[17].x),
+                             static_cast<float>(lms[4].y - lms[17].y));
+    float d3_17 = std::hypot(static_cast<float>(lms[3].x - lms[17].x),
+                             static_cast<float>(lms[3].y - lms[17].y));
+
+    if (thumb_out > thumb_margin && d4_17 > d3_17 * 1.05f) {
+        out_mask[0] = '1';
+        count++;
     }
 
+    // בדיקת 4 האצבעות האחרות לאורך הציר המקומי u (עמיד לסיבוב היד)
     const int pip_indices[4] = {6, 10, 14, 18};
     const int tip_indices[4] = {8, 12, 16, 20};
 
     for (int i = 0; i < 4; ++i) {
-        if (lms[pip_indices[i]].y >= lms[tip_indices[i]].y) {
+        float du = static_cast<float>(lms[tip_indices[i]].x - lms[pip_indices[i]].x) * ux +
+                   static_cast<float>(lms[tip_indices[i]].y - lms[pip_indices[i]].y) * uy;
+        if (du >= 0.0f) {
+            out_mask[i + 1] = '1';
             count++;
         }
     }
 
     return count;
 }
-
 /**
  * @brief Executes the full hand detection/tracking state machine on a single BGR frame.
  *
@@ -706,6 +716,6 @@ bool HandTracker::process(const cv::Mat& bgr_frame, HandResult& out_result) {
     }
 
     // Classify handedness and compute raised finger count for display output
-    out_result.raised_fingers = countFingers(out_result.landmarks, out_result.hand_type);
+    out_result.raised_fingers = countFingers(out_result.landmarks, out_result.hand_type, out_result.finger_mask);
     return true;
 }

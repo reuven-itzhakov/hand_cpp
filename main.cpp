@@ -1,34 +1,109 @@
 #include "HandTracker.hpp"
-#include "Max7219.hpp"
-#include "SignalHandler.hpp"
+#include <dirent.h>
 #include <sched.h>
+#include <algorithm>
+#include <cctype>
 #include <chrono>
 #include <iostream>
-#include <thread>
+#include <stdexcept>
+#include <string>
+#include <vector>
+#include <cmath>
+#include <sys/stat.h>
 
 namespace {
-// Reduced capture resolution lowers USB UVC bandwidth and YUYV-to-BGR CPU cost
-// without degrading inference accuracy (models operate at 192x192 and 224x224)
-constexpr int kCaptureWidth = 320;
-constexpr int kCaptureHeight = 240;
+
+bool isSupportedImage(const std::string& filename) {
+    size_t dot = filename.find_last_of('.');
+    if (dot == std::string::npos) return false;
+    std::string ext = filename.substr(dot);
+    std::transform(ext.begin(), ext.end(), ext.begin(),
+                   [](unsigned char c) { return static_cast<char>(std::tolower(c)); });
+    return (ext == ".jpg" || ext == ".jpeg" || ext == ".png");
+}
+
+// מחלץ מסכה של 5 סיביות מתחילת שם הקובץ (למשל "10011 (1).jpg" -> "10011")
+bool extractExpectedMask(const std::string& filename, std::string& out_mask) {
+    size_t dot = filename.find_last_of('.');
+    std::string stem = (dot == std::string::npos) ? filename : filename.substr(0, dot);
+
+    if (stem.size() < 5) return false;
+    for (int i = 0; i < 5; ++i) {
+        if (stem[i] != '0' && stem[i] != '1') return false;
+    }
+    // מונע התאמה שגויה לרצף של יותר מ-5 ספרות (למשל "100110.jpg")
+    if (stem.size() > 5 && std::isdigit(static_cast<unsigned char>(stem[5]))) {
+        return false;
+    }
+
+    out_mask = stem.substr(0, 5);
+    return true;
+}
+
+std::vector<std::string> listFiles(const std::string& dir_path) {
+    DIR* dir = opendir(dir_path.c_str());
+    if (!dir) {
+        throw std::runtime_error("Cannot open directory: " + dir_path);
+    }
+
+    std::vector<std::string> files;
+    while (struct dirent* entry = readdir(dir)) {
+        std::string name(entry->d_name);
+        if (name == "." || name == "..") continue;
+        files.push_back(name);
+    }
+    closedir(dir);
+
+    std::sort(files.begin(), files.end());
+    return files;
+}
+
+void saveFailDebug(const cv::Mat& img, const std::string& filename,
+                   const HandResult& res) {
+    cv::Mat dbg = img.clone();
+    const auto& lms = res.landmarks;
+
+    const int edges[][2] = {
+        {0,1},{1,2},{2,3},{3,4},
+        {0,5},{5,6},{6,7},{7,8},
+        {0,9},{9,10},{10,11},{11,12},
+        {0,13},{13,14},{14,15},{15,16},
+        {0,17},{17,18},{18,19},{19,20},
+        {5,9},{9,13},{13,17}
+    };
+    for (const auto& e : edges) {
+        cv::line(dbg, lms[e[0]], lms[e[1]], cv::Scalar(0, 255, 0), 1);
+    }
+    for (size_t i = 0; i < lms.size(); ++i) {
+        cv::Scalar color = (i == 3 || i == 4) ? cv::Scalar(0, 0, 255) : cv::Scalar(255, 0, 0);
+        cv::circle(dbg, lms[i], 2, color, -1);
+    }
+    cv::imwrite("debug_fails/" + filename, dbg);
+
+    int palm_w = std::abs(lms[5].x - lms[17].x);
+    int thumb_margin = std::max(4, static_cast<int>(palm_w * 0.18f));
+    int thumb_dx = (res.hand_type == "Right")
+        ? (lms[4].x - lms[3].x)
+        : (lms[3].x - lms[4].x);
+
+    auto dist = [&](int a, int b) {
+        return std::hypot(static_cast<double>(lms[a].x - lms[b].x),
+                          static_cast<double>(lms[a].y - lms[b].y));
+    };
+    double d4_17 = dist(4, 17);
+    double d3_17 = dist(3, 17);
+    double ratio = (d3_17 > 0.0) ? (d4_17 / d3_17) : 0.0;
+
+    std::cout << "    -> palm_w=" << palm_w
+              << " thumb_dx=" << thumb_dx << " (need>" << thumb_margin << ")"
+              << " | d(4,17)/d(3,17)=" << ratio
+              << " | dy(pip-tip): I=" << (lms[6].y - lms[8].y)
+              << " M=" << (lms[10].y - lms[12].y)
+              << " R=" << (lms[14].y - lms[16].y)
+              << " P=" << (lms[18].y - lms[20].y) << "\n";
+}
 } // namespace
 
-/**
- * @brief Entry point for the Raspberry Pi hand-tracking and 7-segment SPI display pipeline.
- *
- * @par Architecture & Lifecycle Order:
- * 1. Constructs `SignalHandler` first so `SIGINT`/`SIGTERM` interception outlives all hardware handles.
- * 2. Initializes `HandTracker` (TFLite palm + landmark models, 4 threads) and `Max7219` (`/dev/spidev0.0`).
- * 3. Opens `/dev/video0` via V4L2 in `320x240` `YUYV` mode and loops until signal termination.
- * 4. Measures per-frame capture + inference latency, debounces display/console updates via `last_state`,
- *    and exits cleanly via RAII teardown (`~VideoCapture`, `~Max7219`, `~SignalHandler`).
- *
- * @return `0` on graceful signal-driven termination, `1` if camera open fails or a fatal exception is thrown.
- *
- * @pre Working directory contains `"hand_detector.tflite"` and `"hand_landmarks_detector.tflite"`;
- *      `/dev/video0` and `/dev/spidev0.0` are accessible to the calling user.
- * @post All hardware devices are released and MAX7219 LEDs are blanked/shut down prior to process exit.
- */
 int main() {
     try {
         cpu_set_t cpuset;
@@ -38,93 +113,84 @@ int main() {
             std::cerr << "Warning: Failed to set CPU affinity\n";
         }
 
-        // Install POSIX SIGINT/SIGTERM handlers first so destruction restores them last (LIFO RAII order)
-        SignalHandler signal_handler;
-
-        // Load TFLite models from CWD (thresholds: 0.65 palm detection, 0.50 landmark tracking, 4 CPU threads)
         HandTracker tracker("hand_detector.tflite", "hand_landmarks_detector.tflite", 0.65f, 0.50f, 1);
-        // Open SPI display at 1 MHz and show '-' idle indicator before camera stream starts
-        Max7219 display("/dev/spidev0.0", 1000000);
-        display.showDash();
 
-        // Open /dev/video0 explicitly through Linux V4L2 backend to ensure deterministic UVC negotiation
-        cv::VideoCapture cap(0, cv::CAP_V4L2);
-        cap.set(cv::CAP_PROP_FRAME_WIDTH, kCaptureWidth);
-        cap.set(cv::CAP_PROP_FRAME_HEIGHT, kCaptureHeight);
-        // Request uncompressed YUYV (4:2:2) to avoid MJPEG decoding overhead on embedded CPU
-        cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('Y', 'U', 'Y', 'V'));
+        const std::string test_dir = "test_data";
+        std::vector<std::string> files = listFiles(test_dir);
 
-        if (!cap.isOpened()) {
-            std::cerr << "CRITICAL ERROR: OpenCV cannot open /dev/video0\n";
-            return 1;
-        }
+        int total_tested = 0;
+        int exact_passed = 0;
+        int count_passed = 0;
+        int no_hand = 0;
+        int skipped = 0;
+        int read_errors = 0;
+        double total_ms = 0.0;
 
-        std::cout << "Starting C++ camera detection (" << kCaptureWidth << "x" << kCaptureHeight
-                  << ") + MAX7219 SPI display... (Press Ctrl+C to exit)\n";
+        mkdir("debug_fails", 0755);
 
-        cv::Mat frame;
-        HandResult result;
-        int displayed_state = -2;   // המצב שמוצג כרגע על ה-MAX7219
-        int candidate_state = -2;   // המצב שנמדד בפריים הנוכחי
-        int stable_frames = 0;      // מונה פריימים רצופים עם אותו מצב
-        constexpr int kDebounceFrames = 2;
-
-        while (signal_handler.shouldRun()) {
-            // Use monotonic steady_clock so system wall-clock/NTP adjustments do not skew latency
-            auto t0 = std::chrono::steady_clock::now();
-
-            // Blocking V4L2 read returns false/empty either on camera error or EINTR from SignalHandler
-            if (!cap.read(frame) || frame.empty()) {
-                // Exit immediately without logging an error or sleeping if interrupted by SIGINT/SIGTERM
-                if (!signal_handler.shouldRun()) {
-                    break;
-                }
-                std::cerr << "ERROR: Empty frame received from camera! Retrying...\n";
-                std::this_thread::sleep_for(std::chrono::milliseconds(200));
+        for (const std::string& filename : files) {
+            std::string expected_mask;
+            if (!isSupportedImage(filename) || !extractExpectedMask(filename, expected_mask)) {
+                skipped++;
+                std::cout << "[SKIP] " << filename << "\n";
                 continue;
             }
-            auto t1 = std::chrono::steady_clock::now();
 
-            // Run two-stage palm detection / ROI landmark tracking on the captured BGR frame
-            bool detected = tracker.process(frame, result);
-            int current_state = detected ? result.raised_fingers : -1;
+            int expected_count = static_cast<int>(
+                std::count(expected_mask.begin(), expected_mask.end(), '1'));
+            std::string path = test_dir + "/" + filename;
 
-            // Compute capture + inference duration in ms and instantaneous throughput in FPS (guard 0-div)
-            auto t2 = std::chrono::steady_clock::now();
-            double cap_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            double proc_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
-            double latency_ms = std::chrono::duration<double, std::milli>(t2 - t0).count();
-            double fps = (latency_ms > 0.0) ? (1000.0 / latency_ms) : 0.0;
-
-            if (current_state == candidate_state) {
-                stable_frames++;
-            } else {
-                candidate_state = current_state;
-                stable_frames = 1;
+            cv::Mat img = cv::imread(path, cv::IMREAD_COLOR);
+            if (img.empty()) {
+                read_errors++;
+                std::cerr << "[ERROR] Cannot read: " << path << "\n";
+                continue;
             }
 
-            if (stable_frames >= kDebounceFrames && candidate_state != displayed_state) {
-                displayed_state = candidate_state;
-                if (displayed_state >= 0) {
-                    std::cout << "Hand: " << result.hand_type
-                              << " | Number of raised fingers: " << displayed_state
-                              << " | OverAll: " << static_cast<int>(latency_ms) << " ms"
-                              << " | Process: " << static_cast<int>(proc_ms) << " ms"
-                              << " | Capture: " << static_cast<int>(cap_ms) << " ms"
-                              << " (" << static_cast<int>(fps) << " FPS)\n";
-                    display.showDigit(displayed_state);
-                } else {
-                    std::cout << "No hand detected"
-                              << " | Latency: " << static_cast<int>(latency_ms) << " ms"
-                              << " (" << static_cast<int>(fps) << " FPS)\n";
-                    display.showDash();
-                }
+            tracker.resetTracking();
+            HandResult result;
+
+            auto t0 = std::chrono::steady_clock::now();
+            bool detected = tracker.process(img, result);
+            auto t1 = std::chrono::steady_clock::now();
+            double latency_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+
+            total_tested++;
+            total_ms += latency_ms;
+
+            if (!detected) {
+                no_hand++;
+                std::cout << "[FAIL] " << filename
+                          << " | Expected: " << expected_mask << " (" << expected_count << ")"
+                          << " | Got: NO HAND"
+                          << " | Latency: " << static_cast<int>(latency_ms) << " ms\n";
+                continue;
+            }
+
+            bool mask_ok = (result.finger_mask == expected_mask);
+            bool count_ok = (result.raised_fingers == expected_count);
+            if (mask_ok) exact_passed++;
+            if (count_ok) count_passed++;
+
+            std::cout << (mask_ok ? "[PASS] " : "[FAIL] ") << filename
+                      << " | Expected: " << expected_mask << " (" << expected_count << ")"
+                      << " | Got: " << result.finger_mask << " (" << result.raised_fingers << ")"
+                      << " | Hand: " << result.hand_type
+                      << " | Latency: " << static_cast<int>(latency_ms) << " ms\n";
+
+            if (!mask_ok) {
+                saveFailDebug(img, filename, result);
             }
         }
 
-        std::cout << "\nTerminating gracefully (Signal " << signal_handler.receivedSignal() << ")...\n";
-        // Release V4L2 device explicitly before display/signal RAII destructors run
-        cap.release();
+        double avg_ms = (total_tested > 0) ? (total_ms / total_tested) : 0.0;
+        std::cout << "\n--- Results ---\n"
+                  << "Tested: " << total_tested
+                  << " (Skipped: " << skipped << ", Read errors: " << read_errors << ")\n"
+                  << "Exact mask match: " << exact_passed << "/" << total_tested << "\n"
+                  << "Count-only match: " << count_passed << "/" << total_tested << "\n"
+                  << "No hand detected: " << no_hand << "\n"
+                  << "Avg inference latency (with palm detect): " << static_cast<int>(avg_ms) << " ms\n";
     } catch (const std::exception& ex) {
         std::cerr << "Fatal exception: " << ex.what() << "\n";
         return 1;

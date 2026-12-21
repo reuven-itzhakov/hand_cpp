@@ -19,6 +19,7 @@ struct HandResult {
     std::vector<cv::Point> landmarks; // 21 MediaPipe hand landmarks (indices 0..20) in original frame pixels
     std::string hand_type;            // Estimated handedness: "Right" or "Left" (assumes upright hand)
     int raised_fingers = 0;           // Count of raised fingers in [0, 5]
+    std::string finger_mask;          // "00000".."11111" (thumb, index, middle, ring, pinky)
 };
 
 /**
@@ -76,7 +77,8 @@ public:
      *       contains 21 points. On tracking loss followed by failed re-detection, `prev_roi_.valid` is `false`.
      */
     bool process(const cv::Mat& bgr_frame, HandResult& out_result);
-
+    void resetTracking() { prev_roi_.valid = false; }
+    
 private:
     /**
      * @brief Normalized SSD anchor center in the palm detector's 192x192 input space.
@@ -157,7 +159,9 @@ private:
      * @param out_hand_type Output string set to `"Right"` or `"Left"`.
      * @return Number of raised fingers in [0, 5].
      */
-    int countFingers(const std::vector<cv::Point>& lms, std::string& out_hand_type) const;
+    int countFingers(const std::vector<cv::Point>& lms,
+                     std::string& out_hand_type,
+                     std::string& out_mask) const;
 
     /**
      * @brief Computes axis-aligned Intersection-over-Union (IoU) between two detections.
