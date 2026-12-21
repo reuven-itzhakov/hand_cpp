@@ -67,11 +67,11 @@ int main() {
         int displayed_state = -2;   // המצב שמוצג כרגע על ה-MAX7219
         int candidate_state = -2;   // המצב שנמדד בפריים הנוכחי
         int stable_frames = 0;      // מונה פריימים רצופים עם אותו מצב
-        constexpr int kDebounceFrames = 3;
+        constexpr int kDebounceFrames = 2;
 
         while (signal_handler.shouldRun()) {
             // Use monotonic steady_clock so system wall-clock/NTP adjustments do not skew latency
-            auto frame_start = std::chrono::steady_clock::now();
+            auto t0 = std::chrono::steady_clock::now();
 
             // Blocking V4L2 read returns false/empty either on camera error or EINTR from SignalHandler
             if (!cap.read(frame) || frame.empty()) {
@@ -83,14 +83,17 @@ int main() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 continue;
             }
+            auto t1 = std::chrono::steady_clock::now();
 
             // Run two-stage palm detection / ROI landmark tracking on the captured BGR frame
             bool detected = tracker.process(frame, result);
             int current_state = detected ? result.raised_fingers : -1;
 
             // Compute capture + inference duration in ms and instantaneous throughput in FPS (guard 0-div)
-            auto frame_end = std::chrono::steady_clock::now();
-            double latency_ms = std::chrono::duration<double, std::milli>(frame_end - frame_start).count();
+            auto t2 = std::chrono::steady_clock::now();
+            double cap_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+            double proc_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
+            double latency_ms = std::chrono::duration<double, std::milli>(t2 - t0).count();
             double fps = (latency_ms > 0.0) ? (1000.0 / latency_ms) : 0.0;
 
             if (current_state == candidate_state) {
@@ -105,7 +108,9 @@ int main() {
                 if (displayed_state >= 0) {
                     std::cout << "Hand: " << result.hand_type
                               << " | Number of raised fingers: " << displayed_state
-                              << " | Latency: " << static_cast<int>(latency_ms) << " ms"
+                              << " | OverAll: " << static_cast<int>(latency_ms) << " ms"
+                              << " | Process: " << static_cast<int>(proc_ms) << " ms"
+                              << " | Capture: " << static_cast<int>(cap_ms) << " ms"
                               << " (" << static_cast<int>(fps) << " FPS)\n";
                     display.showDigit(displayed_state);
                 } else {
