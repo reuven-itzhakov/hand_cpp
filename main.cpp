@@ -16,8 +16,8 @@
 #include <vector>
 
 namespace {
-constexpr int kCaptureWidth = 320;
-constexpr int kCaptureHeight = 240;
+constexpr int kCaptureWidth = 640;
+constexpr int kCaptureHeight = 480;
 constexpr int kDebounceFrames = 2;
 constexpr size_t kReserveFrames = 20000;
 constexpr size_t kWarmupFrames = 5;
