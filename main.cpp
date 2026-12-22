@@ -9,6 +9,7 @@
 #include <fstream>
 #include <iomanip>
 #include <iostream>
+#include <memory>
 #include <sched.h>
 #include <string>
 #include <thread>
@@ -51,6 +52,16 @@ struct FrameSample {
 inline double elapsedMs(std::chrono::steady_clock::time_point start,
                         std::chrono::steady_clock::time_point end) {
     return std::chrono::duration<double, std::milli>(end - start).count();
+}
+
+void printUsage(const char* prog) {
+    std::cout << "Usage: " << prog << " [options] [output.csv]\n"
+              << "Options:\n"
+              << "  --video <path>   Run benchmark on a pre-recorded video file\n"
+              << "  --out <path>     Output CSV path (default: latency_jitter_log.csv)\n"
+              << "  --resize         Resize video frames to " << kCaptureWidth << "x" << kCaptureHeight << "\n"
+              << "  --no-spi         Skip opening /dev/spidev0.0\n"
+              << "  -h, --help       Show this help message\n";
 }
 
 void writeCsv(const std::string& path, const std::vector<FrameSample>& samples) {
@@ -133,7 +144,7 @@ void printMetricStats(const std::string& label, std::vector<double> vals) {
               << ", max=" << vals.back() << " ms\n";
 }
 
-void printSummary(const std::vector<FrameSample>& samples) {
+void printSummary(const std::vector<FrameSample>& samples, bool video_mode) {
     if (samples.empty()) {
         std::cout << "No frames captured.\n";
         return;
@@ -167,9 +178,11 @@ void printSummary(const std::vector<FrameSample>& samples) {
         }
     }
 
-    std::cout << "\n=== Latency & Jitter Summary (warmup skipped: " << start_idx << " frames) ===\n";
+    std::cout << "\n=== Latency & Jitter Summary (source: "
+              << (video_mode ? "video" : "camera")
+              << ", warmup skipped: " << start_idx << " frames) ===\n";
     printMetricStats("All End-to-End Latency", all_lat);
-    printMetricStats("All Capture (V4L2)", all_cap);
+    printMetricStats(video_mode ? "All Decode (Video)" : "All Capture (V4L2)", all_cap);
     printMetricStats("All Process (TFLite+CV)", all_proc);
     printMetricStats("All Loop Period", all_period);
     printMetricStats("All Latency Jitter |dL|", all_jit);
@@ -193,7 +206,44 @@ void printSummary(const std::vector<FrameSample>& samples) {
 } // namespace
 
 int main(int argc, char* argv[]) {
-    const std::string csv_path = (argc > 1) ? argv[1] : "latency_jitter_log.csv";
+    std::string video_path;
+    std::string csv_path = "latency_jitter_log.csv";
+    bool use_spi = true;
+    bool resize_to_capture = false;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--video") {
+            if (i + 1 >= argc) {
+                std::cerr << "ERROR: --video requires a file path\n";
+                printUsage(argv[0]);
+                return 1;
+            }
+            video_path = argv[++i];
+        } else if (arg == "--out") {
+            if (i + 1 >= argc) {
+                std::cerr << "ERROR: --out requires a CSV file path\n";
+                printUsage(argv[0]);
+                return 1;
+            }
+            csv_path = argv[++i];
+        } else if (arg == "--no-spi") {
+            use_spi = false;
+        } else if (arg == "--resize") {
+            resize_to_capture = true;
+        } else if (arg == "-h" || arg == "--help") {
+            printUsage(argv[0]);
+            return 0;
+        } else if (!arg.empty() && arg[0] != '-') {
+            csv_path = arg;
+        } else {
+            std::cerr << "ERROR: Unknown argument: " << arg << "\n";
+            printUsage(argv[0]);
+            return 1;
+        }
+    }
+
+    const bool video_mode = !video_path.empty();
 
     try {
         cpu_set_t cpuset;
@@ -207,25 +257,63 @@ int main(int argc, char* argv[]) {
 
         // Note: num_threads=1 (pinned to CPU 3)
         HandTracker tracker("hand_detector.tflite", "hand_landmarks_detector.tflite", 0.65f, 0.50f, 1);
-        Max7219 display("/dev/spidev0.0", 1000000);
-        display.showDash();
 
-        cv::VideoCapture cap(0, cv::CAP_V4L2);
-        cap.set(cv::CAP_PROP_FRAME_WIDTH, kCaptureWidth);
-        cap.set(cv::CAP_PROP_FRAME_HEIGHT, kCaptureHeight);
-        cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('Y', 'U', 'Y', 'V'));
+        std::unique_ptr<Max7219> display;
+        if (use_spi) {
+            display.reset(new Max7219("/dev/spidev0.0", 1000000));
+            display->showDash();
+        }
 
-        if (!cap.isOpened()) {
-            std::cerr << "CRITICAL ERROR: OpenCV cannot open /dev/video0\n";
-            return 1;
+        cv::VideoCapture cap;
+        if (video_mode) {
+            cap.open(video_path);
+            if (!cap.isOpened()) {
+                std::cerr << "CRITICAL ERROR: OpenCV cannot open video file: " << video_path << "\n";
+                return 1;
+            }
+        } else {
+            cap.open(0, cv::CAP_V4L2);
+            cap.set(cv::CAP_PROP_FRAME_WIDTH, kCaptureWidth);
+            cap.set(cv::CAP_PROP_FRAME_HEIGHT, kCaptureHeight);
+            cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('Y', 'U', 'Y', 'V'));
+            if (!cap.isOpened()) {
+                std::cerr << "CRITICAL ERROR: OpenCV cannot open /dev/video0\n";
+                return 1;
+            }
         }
 
         std::vector<FrameSample> samples;
-        samples.reserve(kReserveFrames);
+        if (video_mode) {
+            int vw = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_WIDTH));
+            int vh = static_cast<int>(cap.get(cv::CAP_PROP_FRAME_HEIGHT));
+            double vfps = cap.get(cv::CAP_PROP_FPS);
+            double vframes = cap.get(cv::CAP_PROP_FRAME_COUNT);
 
-        std::cout << "Benchmark started (" << kCaptureWidth << "x" << kCaptureHeight
-                  << ", output: " << csv_path << "). Logging in RAM until Ctrl+C...\n";
+            std::cout << "Video benchmark started: " << video_path
+                      << " (" << vw << "x" << vh << ", " << vfps << " FPS";
+            if (vframes > 0.0) {
+                std::cout << ", " << static_cast<size_t>(vframes) << " frames";
+            }
+            std::cout << ", output: " << csv_path << ").\n";
 
+            if ((vw != kCaptureWidth || vh != kCaptureHeight) && !resize_to_capture) {
+                std::cout << "Note: Video resolution differs from camera ("
+                          << kCaptureWidth << "x" << kCaptureHeight
+                          << "). Pass --resize to match camera dimensions.\n";
+            }
+
+            if (vframes > 0.0 && vframes < 500000.0) {
+                samples.reserve(std::max(kReserveFrames, static_cast<size_t>(vframes)));
+            } else {
+                samples.reserve(kReserveFrames);
+            }
+        } else {
+            samples.reserve(kReserveFrames);
+            std::cout << "Camera benchmark started (" << kCaptureWidth << "x" << kCaptureHeight
+                      << ", output: " << csv_path << "). Logging in RAM until Ctrl+C...\n";
+        }
+
+        cv::Mat raw_frame;
         cv::Mat frame;
         HandResult result;
         int displayed_state = -2;
@@ -235,6 +323,7 @@ int main(int argc, char* argv[]) {
         const auto run_start = std::chrono::steady_clock::now();
         bool has_prev_frame = false;
         bool has_prev_period = false;
+        bool video_ended = false;
         auto prev_t0 = run_start;
         double prev_latency_ms = 0.0;
         double prev_period_ms = 0.0;
@@ -243,13 +332,25 @@ int main(int argc, char* argv[]) {
         while (signal_handler.shouldRun()) {
             auto t0 = std::chrono::steady_clock::now();
 
-            if (!cap.read(frame) || frame.empty()) {
+            if (!cap.read(raw_frame) || raw_frame.empty()) {
                 if (!signal_handler.shouldRun()) {
+                    break;
+                }
+                if (video_mode) {
+                    video_ended = true;
                     break;
                 }
                 std::cerr << "ERROR: Empty frame received from camera! Retrying...\n";
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 continue;
+            }
+
+            if (video_mode && resize_to_capture &&
+                (raw_frame.cols != kCaptureWidth || raw_frame.rows != kCaptureHeight)) {
+                cv::resize(raw_frame, frame, cv::Size(kCaptureWidth, kCaptureHeight),
+                           0, 0, cv::INTER_AREA);
+            } else {
+                frame = raw_frame;
             }
             auto t1 = std::chrono::steady_clock::now();
 
@@ -268,14 +369,16 @@ int main(int argc, char* argv[]) {
             double spi_ms = 0.0;
             if (stable_frames >= kDebounceFrames && candidate_state != displayed_state) {
                 displayed_state = candidate_state;
-                auto t_spi0 = std::chrono::steady_clock::now();
-                if (displayed_state >= 0) {
-                    display.showDigit(displayed_state);
-                } else {
-                    display.showDash();
+                if (display) {
+                    auto t_spi0 = std::chrono::steady_clock::now();
+                    if (displayed_state >= 0) {
+                        display->showDigit(displayed_state);
+                    } else {
+                        display->showDash();
+                    }
+                    spi_ms = elapsedMs(t_spi0, std::chrono::steady_clock::now());
+                    spi_updated = true;
                 }
-                spi_ms = elapsedMs(t_spi0, std::chrono::steady_clock::now());
-                spi_updated = true;
             }
 
             auto t3 = std::chrono::steady_clock::now();
@@ -328,11 +431,15 @@ int main(int argc, char* argv[]) {
             samples.push_back(s);
         }
 
-        std::cout << "\nTerminating gracefully (Signal " << signal_handler.receivedSignal() << ")...\n";
+        if (video_ended) {
+            std::cout << "\nFinished processing video (" << frame_idx << " frames).\n";
+        } else {
+            std::cout << "\nTerminating gracefully (Signal " << signal_handler.receivedSignal() << ")...\n";
+        }
         cap.release();
 
         writeCsv(csv_path, samples);
-        printSummary(samples);
+        printSummary(samples, video_mode);
     } catch (const std::exception& ex) {
         std::cerr << "Fatal exception: " << ex.what() << "\n";
         return 1;
