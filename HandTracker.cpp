@@ -4,6 +4,7 @@
 #include <cmath>
 #include <cstring>
 #include <stdexcept>
+#include <chrono>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -48,6 +49,11 @@ inline float normalizeRadians(float angle) {
     // Shift by +pi, divide by 2*pi, and floor to wrap into a single [-pi, pi) period
     return angle - 2.0f * static_cast<float>(M_PI) *
            std::floor((angle + static_cast<float>(M_PI)) / (2.0f * static_cast<float>(M_PI)));
+}
+
+inline double elapsedMs(std::chrono::steady_clock::time_point start,
+                        std::chrono::steady_clock::time_point end) {
+    return std::chrono::duration<double, std::milli>(end - start).count();
 }
 } // namespace
 
@@ -204,7 +210,10 @@ bool HandTracker::detectPalm(const cv::Mat& rgb_frame, Detection& best_det) {
                 kDetInputSize * kDetInputSize * 3 * sizeof(float));
 
     // Execute palm detector inference
-    if (det_interpreter_->Invoke() != kTfLiteOk) {
+    auto t_inf0 = std::chrono::steady_clock::now();
+    TfLiteStatus status = det_interpreter_->Invoke();
+    last_metrics_.det_infer_ms += elapsedMs(t_inf0, std::chrono::steady_clock::now());
+    if (status != kTfLiteOk) {
         return false;
     }
 
@@ -256,6 +265,7 @@ bool HandTracker::detectPalm(const cv::Mat& rgb_frame, Detection& best_det) {
     // Merge overlapping detections; non-empty candidates guarantees merged[0] is the highest-scoring hand
     std::vector<Detection> merged = weightedNMS(candidates, 0.3f);
     best_det = merged[0];
+    last_metrics_.det_score = best_det.score;
     return true;
 }
 
@@ -525,7 +535,10 @@ bool HandTracker::predictLandmarks(const cv::Mat& rgb_frame, const Roi& roi,
                 kLmInputSize * kLmInputSize * 3 * sizeof(float));
 
     // Execute landmark inference
-    if (lm_interpreter_->Invoke() != kTfLiteOk) {
+    auto t_inf0 = std::chrono::steady_clock::now();
+    TfLiteStatus status = lm_interpreter_->Invoke();
+    last_metrics_.lm_infer_ms += elapsedMs(t_inf0, std::chrono::steady_clock::now());
+    if (status != kTfLiteOk) {
         return false;
     }
 
@@ -535,6 +548,7 @@ bool HandTracker::predictLandmarks(const cv::Mat& rgb_frame, const Roi& roi,
 
     // Enforce tracking confidence threshold; failure triggers palm re-detection in process()
     out_score = presence[0];
+    last_metrics_.lm_score = out_score;
     if (out_score < tracking_con_) {
         return false;
     }
@@ -673,15 +687,23 @@ int HandTracker::countFingers(const std::vector<cv::Point>& lms,
  * @post On `true`, `prev_roi_.valid == true` and `out_result.landmarks.size() == 21`.
  */
 bool HandTracker::process(const cv::Mat& bgr_frame, HandResult& out_result) {
-    // Convert BGR (V4L2/OpenCV capture order) to RGB expected by both TFLite models
+    last_metrics_ = FrameMetrics{};
+
+    auto t_cvt0 = std::chrono::steady_clock::now();
     cv::Mat rgb_frame;
     cv::cvtColor(bgr_frame, rgb_frame, cv::COLOR_BGR2RGB);
+    last_metrics_.cvt_ms = elapsedMs(t_cvt0, std::chrono::steady_clock::now());
 
     // Stage 1: Reuse previous ROI if valid; otherwise run initial full-frame palm detection
+    const bool had_prev_roi = prev_roi_.valid;
     Roi roi = prev_roi_;
     if (!roi.valid) {
         Detection det;
-        if (!detectPalm(rgb_frame, det)) {
+        auto t_d0 = std::chrono::steady_clock::now();
+        bool det_ok = detectPalm(rgb_frame, det);
+        last_metrics_.det_ms += elapsedMs(t_d0, std::chrono::steady_clock::now());
+        last_metrics_.det_calls++;
+        if (!det_ok) {
             return false;
         }
         roi = detectionToRoi(det, rgb_frame.cols, rgb_frame.rows);
@@ -690,15 +712,31 @@ bool HandTracker::process(const cv::Mat& bgr_frame, HandResult& out_result) {
     // Stage 2: Infer 21 landmarks; if cached ROI tracking fails, fall back to palm re-detection
     std::vector<cv::Point2f> lms_f;
     float presence_score = 0.0f;
-    if (!predictLandmarks(rgb_frame, roi, lms_f, presence_score)) {
-        // Tracking lost the hand: invalidate cached ROI and retry full detection on current frame
+    auto t_l0 = std::chrono::steady_clock::now();
+    bool lm_ok = predictLandmarks(rgb_frame, roi, lms_f, presence_score);
+    last_metrics_.lm_ms += elapsedMs(t_l0, std::chrono::steady_clock::now());
+    last_metrics_.lm_calls++;
+
+    if (!lm_ok) {
+        if (had_prev_roi) {
+            last_metrics_.tracking_fallback = true;
+        }
         prev_roi_.valid = false;
         Detection det;
-        if (!detectPalm(rgb_frame, det)) {
+        auto t_d1 = std::chrono::steady_clock::now();
+        bool det_ok = detectPalm(rgb_frame, det);
+        last_metrics_.det_ms += elapsedMs(t_d1, std::chrono::steady_clock::now());
+        last_metrics_.det_calls++;
+        if (!det_ok) {
             return false;
         }
         roi = detectionToRoi(det, rgb_frame.cols, rgb_frame.rows);
-        if (!predictLandmarks(rgb_frame, roi, lms_f, presence_score)) {
+
+        auto t_l1 = std::chrono::steady_clock::now();
+        lm_ok = predictLandmarks(rgb_frame, roi, lms_f, presence_score);
+        last_metrics_.lm_ms += elapsedMs(t_l1, std::chrono::steady_clock::now());
+        last_metrics_.lm_calls++;
+        if (!lm_ok) {
             return false;
         }
     }
@@ -716,6 +754,8 @@ bool HandTracker::process(const cv::Mat& bgr_frame, HandResult& out_result) {
     }
 
     // Classify handedness and compute raised finger count for display output
+    auto t_cnt0 = std::chrono::steady_clock::now();
     out_result.raised_fingers = countFingers(out_result.landmarks, out_result.hand_type, out_result.finger_mask);
+    last_metrics_.count_ms = elapsedMs(t_cnt0, std::chrono::steady_clock::now());
     return true;
 }

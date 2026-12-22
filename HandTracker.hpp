@@ -23,6 +23,23 @@ struct HandResult {
 };
 
 /**
+ * @brief Per-frame timing and execution-path metrics populated on every process() call.
+ */
+struct FrameMetrics {
+    double cvt_ms = 0.0;            // המרת BGR ל-RGB
+    double det_ms = 0.0;            // זמן כולל ב-detectPalm (resize, padding, Invoke, NMS)
+    double det_infer_ms = 0.0;      // זמן Invoke נטו של מודל 1 (Palm Detector)
+    double lm_ms = 0.0;             // זמן כולל ב-predictLandmarks (סכום כל הקריאות בפריים)
+    double lm_infer_ms = 0.0;       // זמן Invoke נטו של מודל 2 (Landmarks)
+    double count_ms = 0.0;          // זמן חישוב countFingers
+    int det_calls = 0;              // כמה פעמים מודל 1 רץ בפריים (0 = מעקב טהור)
+    int lm_calls = 0;               // כמה פעמים מודל 2 רץ בפריים (0, 1 או 2)
+    bool tracking_fallback = false; // true אם המעקב נכשל ונדרש זיהוי מחדש
+    float det_score = 0.0f;         // ציון הביטחון הגבוה ביותר במודל 1
+    float lm_score = 0.0f;          // ציון נוכחות היד במודל 2
+};
+
+/**
  * @brief Two-stage TensorFlow Lite hand detection and tracking engine (MediaPipe models).
  *
  * @par Architecture and Data Flow:
@@ -78,6 +95,7 @@ public:
      */
     bool process(const cv::Mat& bgr_frame, HandResult& out_result);
     void resetTracking() { prev_roi_.valid = false; }
+    const FrameMetrics& getLastMetrics() const noexcept { return last_metrics_; }
     
 private:
     /**
@@ -193,4 +211,5 @@ private:
 
     std::vector<Anchor> anchors_; // Static array of 2016 normalized anchors computed once in constructor
     Roi prev_roi_;                // Cached ROI from previous frame for fast inter-frame tracking
+    FrameMetrics last_metrics_; // מתעדכן בכל קריאה ל-process(), גם כשלא זוהתה יד
 };

@@ -1,35 +1,200 @@
 #include "HandTracker.hpp"
 #include "Max7219.hpp"
 #include "SignalHandler.hpp"
-#include <sched.h>
+
+#include <algorithm>
 #include <chrono>
+#include <cmath>
+#include <cstddef>
+#include <fstream>
+#include <iomanip>
 #include <iostream>
+#include <sched.h>
+#include <string>
 #include <thread>
+#include <vector>
 
 namespace {
-// Reduced capture resolution lowers USB UVC bandwidth and YUYV-to-BGR CPU cost
-// without degrading inference accuracy (models operate at 192x192 and 224x224)
 constexpr int kCaptureWidth = 320;
 constexpr int kCaptureHeight = 240;
+constexpr int kDebounceFrames = 2;
+constexpr size_t kReserveFrames = 20000;
+constexpr size_t kWarmupFrames = 5;
+
+struct FrameSample {
+    size_t frame_idx = 0;
+    double timestamp_ms = 0.0;
+    double period_ms = 0.0;
+    double cap_ms = 0.0;
+    double proc_ms = 0.0;
+    double cvt_ms = 0.0;
+    double det_ms = 0.0;
+    double det_infer_ms = 0.0;
+    double lm_ms = 0.0;
+    double lm_infer_ms = 0.0;
+    double count_ms = 0.0;
+    double spi_ms = 0.0;
+    double latency_ms = 0.0;
+    double jitter_ms = 0.0;
+    double period_jitter_ms = 0.0;
+    bool detected = false;
+    int raw_fingers = -1;
+    int displayed_state = -2;
+    bool spi_updated = false;
+    int det_calls = 0;
+    int lm_calls = 0;
+    bool tracking_fallback = false;
+    float det_score = 0.0f;
+    float lm_score = 0.0f;
+};
+
+inline double elapsedMs(std::chrono::steady_clock::time_point start,
+                        std::chrono::steady_clock::time_point end) {
+    return std::chrono::duration<double, std::milli>(end - start).count();
+}
+
+void writeCsv(const std::string& path, const std::vector<FrameSample>& samples) {
+    std::ofstream file(path);
+    if (!file.is_open()) {
+        std::cerr << "ERROR: Could not open CSV output file: " << path << "\n";
+        return;
+    }
+
+    file << "frame_idx,timestamp_ms,period_ms,cap_ms,proc_ms,cvt_ms,det_ms,det_infer_ms,"
+            "lm_ms,lm_infer_ms,count_ms,spi_ms,latency_ms,jitter_ms,period_jitter_ms,"
+            "detected,raw_fingers,displayed_state,spi_updated,det_calls,lm_calls,"
+            "tracking_fallback,det_score,lm_score\n";
+
+    file << std::fixed << std::setprecision(3);
+    for (const auto& s : samples) {
+        file << s.frame_idx << ','
+             << s.timestamp_ms << ','
+             << s.period_ms << ','
+             << s.cap_ms << ','
+             << s.proc_ms << ','
+             << s.cvt_ms << ','
+             << s.det_ms << ','
+             << s.det_infer_ms << ','
+             << s.lm_ms << ','
+             << s.lm_infer_ms << ','
+             << s.count_ms << ','
+             << s.spi_ms << ','
+             << s.latency_ms << ','
+             << s.jitter_ms << ','
+             << s.period_jitter_ms << ','
+             << (s.detected ? 1 : 0) << ','
+             << s.raw_fingers << ','
+             << s.displayed_state << ','
+             << (s.spi_updated ? 1 : 0) << ','
+             << s.det_calls << ','
+             << s.lm_calls << ','
+             << (s.tracking_fallback ? 1 : 0) << ','
+             << s.det_score << ','
+             << s.lm_score << '\n';
+    }
+    std::cout << "Saved " << samples.size() << " frame records to " << path << "\n";
+}
+
+void printMetricStats(const std::string& label, std::vector<double> vals) {
+    if (vals.empty()) {
+        std::cout << "  " << label << ": (no samples)\n";
+        return;
+    }
+
+    double sum = 0.0;
+    for (double v : vals) {
+        sum += v;
+    }
+    double mean = sum / static_cast<double>(vals.size());
+
+    double sq_sum = 0.0;
+    for (double v : vals) {
+        double d = v - mean;
+        sq_sum += d * d;
+    }
+    double stddev = std::sqrt(sq_sum / static_cast<double>(vals.size()));
+
+    std::sort(vals.begin(), vals.end());
+    auto pct = [&](double p) -> double {
+        double idx = (p / 100.0) * static_cast<double>(vals.size() - 1);
+        size_t lo = static_cast<size_t>(std::floor(idx));
+        size_t hi = static_cast<size_t>(std::ceil(idx));
+        double frac = idx - static_cast<double>(lo);
+        return vals[lo] * (1.0 - frac) + vals[hi] * frac;
+    };
+
+    std::cout << std::fixed << std::setprecision(3)
+              << "  " << label << " (n=" << vals.size() << "): "
+              << "mean=" << mean << " ms, std=" << stddev
+              << ", min=" << vals.front()
+              << ", p50=" << pct(50.0)
+              << ", p95=" << pct(95.0)
+              << ", p99=" << pct(99.0)
+              << ", max=" << vals.back() << " ms\n";
+}
+
+void printSummary(const std::vector<FrameSample>& samples) {
+    if (samples.empty()) {
+        std::cout << "No frames captured.\n";
+        return;
+    }
+
+    size_t start_idx = (samples.size() > kWarmupFrames) ? kWarmupFrames : 0;
+    std::vector<double> all_lat, all_cap, all_proc, all_period, all_jit, all_pjit;
+    std::vector<double> track_lat, track_jit, det_lat;
+
+    for (size_t i = start_idx; i < samples.size(); ++i) {
+        const auto& s = samples[i];
+        all_lat.push_back(s.latency_ms);
+        all_cap.push_back(s.cap_ms);
+        all_proc.push_back(s.proc_ms);
+        if (s.period_ms > 0.0) {
+            all_period.push_back(s.period_ms);
+        }
+        if (s.frame_idx > 0) {
+            all_jit.push_back(s.jitter_ms);
+        }
+        if (s.frame_idx > 1) {
+            all_pjit.push_back(s.period_jitter_ms);
+        }
+        if (s.det_calls == 0 && s.lm_calls == 1) {
+            track_lat.push_back(s.latency_ms);
+            if (s.frame_idx > 0) {
+                track_jit.push_back(s.jitter_ms);
+            }
+        } else if (s.det_calls > 0) {
+            det_lat.push_back(s.latency_ms);
+        }
+    }
+
+    std::cout << "\n=== Latency & Jitter Summary (warmup skipped: " << start_idx << " frames) ===\n";
+    printMetricStats("All End-to-End Latency", all_lat);
+    printMetricStats("All Capture (V4L2)", all_cap);
+    printMetricStats("All Process (TFLite+CV)", all_proc);
+    printMetricStats("All Loop Period", all_period);
+    printMetricStats("All Latency Jitter |dL|", all_jit);
+    printMetricStats("All Period Jitter |dT|", all_pjit);
+    printMetricStats("Tracking-Only Latency", track_lat);
+    printMetricStats("Tracking-Only Jitter", track_jit);
+    printMetricStats("Detection/Fallback Lat", det_lat);
+
+    if (!all_period.empty()) {
+        double mean_period = 0.0;
+        for (double p : all_period) {
+            mean_period += p;
+        }
+        mean_period /= static_cast<double>(all_period.size());
+        if (mean_period > 0.0) {
+            std::cout << std::fixed << std::setprecision(2)
+                      << "  Effective Avg FPS (from period): " << (1000.0 / mean_period) << " FPS\n";
+        }
+    }
+}
 } // namespace
 
-/**
- * @brief Entry point for the Raspberry Pi hand-tracking and 7-segment SPI display pipeline.
- *
- * @par Architecture & Lifecycle Order:
- * 1. Constructs `SignalHandler` first so `SIGINT`/`SIGTERM` interception outlives all hardware handles.
- * 2. Initializes `HandTracker` (TFLite palm + landmark models, 4 threads) and `Max7219` (`/dev/spidev0.0`).
- * 3. Opens `/dev/video0` via V4L2 in `320x240` `YUYV` mode and loops until signal termination.
- * 4. Measures per-frame capture + inference latency, debounces display/console updates via `last_state`,
- *    and exits cleanly via RAII teardown (`~VideoCapture`, `~Max7219`, `~SignalHandler`).
- *
- * @return `0` on graceful signal-driven termination, `1` if camera open fails or a fatal exception is thrown.
- *
- * @pre Working directory contains `"hand_detector.tflite"` and `"hand_landmarks_detector.tflite"`;
- *      `/dev/video0` and `/dev/spidev0.0` are accessible to the calling user.
- * @post All hardware devices are released and MAX7219 LEDs are blanked/shut down prior to process exit.
- */
-int main() {
+int main(int argc, char* argv[]) {
+    const std::string csv_path = (argc > 1) ? argv[1] : "latency_jitter_log.csv";
+
     try {
         cpu_set_t cpuset;
         CPU_ZERO(&cpuset);
@@ -38,20 +203,16 @@ int main() {
             std::cerr << "Warning: Failed to set CPU affinity\n";
         }
 
-        // Install POSIX SIGINT/SIGTERM handlers first so destruction restores them last (LIFO RAII order)
         SignalHandler signal_handler;
 
-        // Load TFLite models from CWD (thresholds: 0.65 palm detection, 0.50 landmark tracking, 4 CPU threads)
+        // Note: num_threads=1 (pinned to CPU 3)
         HandTracker tracker("hand_detector.tflite", "hand_landmarks_detector.tflite", 0.65f, 0.50f, 1);
-        // Open SPI display at 1 MHz and show '-' idle indicator before camera stream starts
         Max7219 display("/dev/spidev0.0", 1000000);
         display.showDash();
 
-        // Open /dev/video0 explicitly through Linux V4L2 backend to ensure deterministic UVC negotiation
         cv::VideoCapture cap(0, cv::CAP_V4L2);
         cap.set(cv::CAP_PROP_FRAME_WIDTH, kCaptureWidth);
         cap.set(cv::CAP_PROP_FRAME_HEIGHT, kCaptureHeight);
-        // Request uncompressed YUYV (4:2:2) to avoid MJPEG decoding overhead on embedded CPU
         cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('Y', 'U', 'Y', 'V'));
 
         if (!cap.isOpened()) {
@@ -59,23 +220,30 @@ int main() {
             return 1;
         }
 
-        std::cout << "Starting C++ camera detection (" << kCaptureWidth << "x" << kCaptureHeight
-                  << ") + MAX7219 SPI display... (Press Ctrl+C to exit)\n";
+        std::vector<FrameSample> samples;
+        samples.reserve(kReserveFrames);
+
+        std::cout << "Benchmark started (" << kCaptureWidth << "x" << kCaptureHeight
+                  << ", output: " << csv_path << "). Logging in RAM until Ctrl+C...\n";
 
         cv::Mat frame;
         HandResult result;
-        int displayed_state = -2;   // המצב שמוצג כרגע על ה-MAX7219
-        int candidate_state = -2;   // המצב שנמדד בפריים הנוכחי
-        int stable_frames = 0;      // מונה פריימים רצופים עם אותו מצב
-        constexpr int kDebounceFrames = 2;
+        int displayed_state = -2;
+        int candidate_state = -2;
+        int stable_frames = 0;
+
+        const auto run_start = std::chrono::steady_clock::now();
+        bool has_prev_frame = false;
+        bool has_prev_period = false;
+        auto prev_t0 = run_start;
+        double prev_latency_ms = 0.0;
+        double prev_period_ms = 0.0;
+        size_t frame_idx = 0;
 
         while (signal_handler.shouldRun()) {
-            // Use monotonic steady_clock so system wall-clock/NTP adjustments do not skew latency
             auto t0 = std::chrono::steady_clock::now();
 
-            // Blocking V4L2 read returns false/empty either on camera error or EINTR from SignalHandler
             if (!cap.read(frame) || frame.empty()) {
-                // Exit immediately without logging an error or sleeping if interrupted by SIGINT/SIGTERM
                 if (!signal_handler.shouldRun()) {
                     break;
                 }
@@ -85,16 +253,9 @@ int main() {
             }
             auto t1 = std::chrono::steady_clock::now();
 
-            // Run two-stage palm detection / ROI landmark tracking on the captured BGR frame
             bool detected = tracker.process(frame, result);
             int current_state = detected ? result.raised_fingers : -1;
-
-            // Compute capture + inference duration in ms and instantaneous throughput in FPS (guard 0-div)
             auto t2 = std::chrono::steady_clock::now();
-            double cap_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            double proc_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
-            double latency_ms = std::chrono::duration<double, std::milli>(t2 - t0).count();
-            double fps = (latency_ms > 0.0) ? (1000.0 / latency_ms) : 0.0;
 
             if (current_state == candidate_state) {
                 stable_frames++;
@@ -103,28 +264,75 @@ int main() {
                 stable_frames = 1;
             }
 
+            bool spi_updated = false;
+            double spi_ms = 0.0;
             if (stable_frames >= kDebounceFrames && candidate_state != displayed_state) {
                 displayed_state = candidate_state;
+                auto t_spi0 = std::chrono::steady_clock::now();
                 if (displayed_state >= 0) {
-                    std::cout << "Hand: " << result.hand_type
-                              << " | Number of raised fingers: " << displayed_state
-                              << " | OverAll: " << static_cast<int>(latency_ms) << " ms"
-                              << " | Process: " << static_cast<int>(proc_ms) << " ms"
-                              << " | Capture: " << static_cast<int>(cap_ms) << " ms"
-                              << " (" << static_cast<int>(fps) << " FPS)\n";
                     display.showDigit(displayed_state);
                 } else {
-                    std::cout << "No hand detected"
-                              << " | Latency: " << static_cast<int>(latency_ms) << " ms"
-                              << " (" << static_cast<int>(fps) << " FPS)\n";
                     display.showDash();
                 }
+                spi_ms = elapsedMs(t_spi0, std::chrono::steady_clock::now());
+                spi_updated = true;
             }
+
+            auto t3 = std::chrono::steady_clock::now();
+            double cap_ms = elapsedMs(t0, t1);
+            double proc_ms = elapsedMs(t1, t2);
+            double latency_ms = elapsedMs(t0, t3);
+
+            double period_ms = 0.0;
+            double period_jitter_ms = 0.0;
+            if (has_prev_frame) {
+                period_ms = elapsedMs(prev_t0, t0);
+                if (has_prev_period) {
+                    period_jitter_ms = std::abs(period_ms - prev_period_ms);
+                }
+                prev_period_ms = period_ms;
+                has_prev_period = true;
+            }
+            double jitter_ms = has_prev_frame ? std::abs(latency_ms - prev_latency_ms) : 0.0;
+
+            prev_t0 = t0;
+            prev_latency_ms = latency_ms;
+            has_prev_frame = true;
+
+            const FrameMetrics& m = tracker.getLastMetrics();
+            FrameSample s;
+            s.frame_idx = frame_idx++;
+            s.timestamp_ms = elapsedMs(run_start, t0);
+            s.period_ms = period_ms;
+            s.cap_ms = cap_ms;
+            s.proc_ms = proc_ms;
+            s.cvt_ms = m.cvt_ms;
+            s.det_ms = m.det_ms;
+            s.det_infer_ms = m.det_infer_ms;
+            s.lm_ms = m.lm_ms;
+            s.lm_infer_ms = m.lm_infer_ms;
+            s.count_ms = m.count_ms;
+            s.spi_ms = spi_ms;
+            s.latency_ms = latency_ms;
+            s.jitter_ms = jitter_ms;
+            s.period_jitter_ms = period_jitter_ms;
+            s.detected = detected;
+            s.raw_fingers = current_state;
+            s.displayed_state = displayed_state;
+            s.spi_updated = spi_updated;
+            s.det_calls = m.det_calls;
+            s.lm_calls = m.lm_calls;
+            s.tracking_fallback = m.tracking_fallback;
+            s.det_score = m.det_score;
+            s.lm_score = m.lm_score;
+            samples.push_back(s);
         }
 
         std::cout << "\nTerminating gracefully (Signal " << signal_handler.receivedSignal() << ")...\n";
-        // Release V4L2 device explicitly before display/signal RAII destructors run
         cap.release();
+
+        writeCsv(csv_path, samples);
+        printSummary(samples);
     } catch (const std::exception& ex) {
         std::cerr << "Fatal exception: " << ex.what() << "\n";
         return 1;
