@@ -9,8 +9,8 @@
 namespace {
 // Reduced capture resolution lowers USB UVC bandwidth and YUYV-to-BGR CPU cost
 // without degrading inference accuracy (models operate at 192x192 and 224x224)
-constexpr int kCaptureWidth = 320;
-constexpr int kCaptureHeight = 240;
+constexpr int kCaptureWidth = 640;
+constexpr int kCaptureHeight = 480;
 } // namespace
 
 /**
