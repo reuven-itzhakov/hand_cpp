@@ -172,59 +172,58 @@ void HandTracker::generateAnchors() {
  * @pre `rgb_frame.cols > 0 && rgb_frame.rows > 0` (avoids division by zero in `scale`),
  *      `anchors_.size() == kNumAnchors`, and `det_interpreter_` expects `[1, 192, 192, 3]` Float32.
  */
-bool HandTracker::detectPalm(const cv::Mat& rgb_frame, Detection& best_det) {
+bool HandTracker::detectPalm(const cv::Mat& rgb_frame, Detection& best_det, PipelineDebug* dbg) {
     const int orig_w = rgb_frame.cols;
     const int orig_h = rgb_frame.rows;
 
-    // Uniform scale factor preserves aspect ratio within the 192x192 letterbox canvas
     float scale = std::min(static_cast<float>(kDetInputSize) / orig_w,
                            static_cast<float>(kDetInputSize) / orig_h);
-    // Round resized content dimensions to integer pixels (clamped <= 192)
     int new_w = static_cast<int>(std::round(orig_w * scale));
     int new_h = static_cast<int>(std::round(orig_h * scale));
-    // Symmetric padding offsets to center the resized image inside 192x192
     int pad_x = (kDetInputSize - new_w) / 2;
     int pad_y = (kDetInputSize - new_h) / 2;
 
-    // Downscale image with bilinear interpolation before padding
     cv::Mat resized;
     cv::resize(rgb_frame, resized, cv::Size(new_w, new_h), 0, 0, cv::INTER_LINEAR);
 
-    // Allocate black (zero) 192x192 canvas and copy resized frame into the centered ROI
     cv::Mat padded = cv::Mat::zeros(kDetInputSize, kDetInputSize, CV_8UC3);
     resized.copyTo(padded(cv::Rect(pad_x, pad_y, new_w, new_h)));
 
-    // Normalize uint8 [0, 255] to float32 [0.0, 1.0]; newly allocated cv::Mat is contiguous for memcpy
+    if (dbg && dbg->capture_enabled) {
+        dbg->det_scale = scale;
+        dbg->det_new_w = new_w;
+        dbg->det_new_h = new_h;
+        dbg->det_pad_x = pad_x;
+        dbg->det_pad_y = pad_y;
+        cv::cvtColor(padded, dbg->det_input_192_bgr, cv::COLOR_RGB2BGR);
+        dbg->det_candidates_192.clear();
+        dbg->raw_candidates_count = 0;
+    }
+
     cv::Mat float_img;
     padded.convertTo(float_img, CV_32FC3, 1.0 / 255.0);
 
-    // Copy 192 * 192 * 3 floats directly into the TFLite input tensor arena
     float* input_data = det_interpreter_->typed_input_tensor<float>(0);
     std::memcpy(input_data, float_img.ptr<float>(),
                 kDetInputSize * kDetInputSize * 3 * sizeof(float));
 
-    // Execute palm detector inference
     if (det_interpreter_->Invoke() != kTfLiteOk) {
         return false;
     }
 
-    // Retrieve output tensors: 18 regression values [cx, cy, w, h, 7*(kx,ky)] and raw score logits
-    const float* regressors = det_interpreter_->typed_output_tensor<float>(0); // [1, 2016, 18]
-    const float* scores = det_interpreter_->typed_output_tensor<float>(1);     // [1, 2016, 1]
+    const float* regressors = det_interpreter_->typed_output_tensor<float>(0);
+    const float* scores = det_interpreter_->typed_output_tensor<float>(1);
 
     std::vector<Detection> candidates;
     for (int i = 0; i < kNumAnchors; ++i) {
-        // Filter by confidence threshold before decoding the 18 regressor coordinates
         float score = sigmoid(scores[i]);
         if (score < detection_con_) {
             continue;
         }
 
-        // Each anchor row packs 18 floats in the detector regressor tensor
         const float* reg = regressors + i * 18;
         const Anchor& anc = anchors_[i];
 
-        // Decode box center (offset from anchor in 192px space) and dimensions in normalized [0, 1] space
         float cx_norm = reg[0] / kDetInputSize + anc.x_center;
         float cy_norm = reg[1] / kDetInputSize + anc.y_center;
         float w_norm = reg[2] / kDetInputSize;
@@ -232,33 +231,84 @@ bool HandTracker::detectPalm(const cv::Mat& rgb_frame, Detection& best_det) {
 
         Detection det;
         det.score = score;
-        // Invert letterbox transform back to original image pixels (undo normalization, padding, and scale)
         det.cx = (cx_norm * kDetInputSize - pad_x) / scale;
         det.cy = (cy_norm * kDetInputSize - pad_y) / scale;
         det.w = (w_norm * kDetInputSize) / scale;
         det.h = (h_norm * kDetInputSize) / scale;
 
-        // Decode all 7 palm keypoints (each offset relative to the same anchor center)
+        DebugDetection d192;
+        if (dbg && dbg->capture_enabled) {
+            d192.score = score;
+            d192.cx = cx_norm * kDetInputSize;
+            d192.cy = cy_norm * kDetInputSize;
+            d192.w = w_norm * kDetInputSize;
+            d192.h = h_norm * kDetInputSize;
+            d192.anchor_idx = i;
+            d192.anchor_192 = cv::Point2f(anc.x_center * kDetInputSize,
+                                          anc.y_center * kDetInputSize);
+        }
+
         for (int k = 0; k < 7; ++k) {
             float kx_norm = reg[4 + 2 * k] / kDetInputSize + anc.x_center;
             float ky_norm = reg[4 + 2 * k + 1] / kDetInputSize + anc.y_center;
             det.keypoints[k].x = (kx_norm * kDetInputSize - pad_x) / scale;
             det.keypoints[k].y = (ky_norm * kDetInputSize - pad_y) / scale;
+            if (dbg && dbg->capture_enabled) {
+                d192.keypoints[k].x = kx_norm * kDetInputSize;
+                d192.keypoints[k].y = ky_norm * kDetInputSize;
+            }
         }
 
         candidates.push_back(det);
+        if (dbg && dbg->capture_enabled) {
+            dbg->det_candidates_192.push_back(d192);
+        }
+    }
+
+    if (dbg && dbg->capture_enabled) {
+        dbg->raw_candidates_count = static_cast<int>(candidates.size());
     }
 
     if (candidates.empty()) {
         return false;
     }
 
-    // Merge overlapping detections; non-empty candidates guarantees merged[0] is the highest-scoring hand
     std::vector<Detection> merged = weightedNMS(candidates, 0.3f);
     best_det = merged[0];
+
+    if (dbg && dbg->capture_enabled) {
+        dbg->det_best_orig.score = best_det.score;
+        dbg->det_best_orig.cx = best_det.cx;
+        dbg->det_best_orig.cy = best_det.cy;
+        dbg->det_best_orig.w = best_det.w;
+        dbg->det_best_orig.h = best_det.h;
+
+        dbg->det_best_192.score = best_det.score;
+        dbg->det_best_192.cx = best_det.cx * scale + pad_x;
+        dbg->det_best_192.cy = best_det.cy * scale + pad_y;
+        dbg->det_best_192.w = best_det.w * scale;
+        dbg->det_best_192.h = best_det.h * scale;
+
+        for (int k = 0; k < 7; ++k) {
+            dbg->det_best_orig.keypoints[k] = best_det.keypoints[k];
+            dbg->det_best_192.keypoints[k].x = best_det.keypoints[k].x * scale + pad_x;
+            dbg->det_best_192.keypoints[k].y = best_det.keypoints[k].y * scale + pad_y;
+        }
+
+        size_t top_idx = 0;
+        for (size_t i = 1; i < dbg->det_candidates_192.size(); ++i) {
+            if (dbg->det_candidates_192[i].score > dbg->det_candidates_192[top_idx].score) {
+                top_idx = i;
+            }
+        }
+        dbg->det_best_192.anchor_idx = dbg->det_candidates_192[top_idx].anchor_idx;
+        dbg->det_best_192.anchor_192 = dbg->det_candidates_192[top_idx].anchor_192;
+        dbg->det_best_orig.anchor_idx = dbg->det_best_192.anchor_idx;
+        dbg->det_best_orig.anchor_192 = dbg->det_best_192.anchor_192;
+    }
+
     return true;
 }
-
 /**
  * @brief Computes axis-aligned Intersection over Union (IoU) for two bounding boxes.
  *
@@ -490,56 +540,61 @@ HandTracker::Roi HandTracker::landmarksToRoi(const std::vector<cv::Point2f>& lms
  *       in [0, 1] rather than a raw logit (unlike `detectPalm`, which applies `sigmoid`).
  */
 bool HandTracker::predictLandmarks(const cv::Mat& rgb_frame, const Roi& roi,
-                                   std::vector<cv::Point2f>& out_lms, float& out_score) {
+                                   std::vector<cv::Point2f>& out_lms, float& out_score,
+                                   PipelineDebug* dbg) {
     float hs = roi.size * 0.5f;
     float cos_r = std::cos(roi.rotation);
     float sin_r = std::sin(roi.rotation);
 
-    // Three rotated ROI corners in source image space: top-left (-hs,-hs), top-right (+hs,-hs), bottom-left (-hs,+hs)
     cv::Point2f src_pts[3] = {
         {roi.cx + (-hs * cos_r - (-hs) * sin_r), roi.cy + (-hs * sin_r + (-hs) * cos_r)},
         {roi.cx + ( hs * cos_r - (-hs) * sin_r), roi.cy + ( hs * sin_r + (-hs) * cos_r)},
         {roi.cx + (-hs * cos_r - ( hs) * sin_r), roi.cy + (-hs * sin_r + ( hs) * cos_r)}
     };
 
-    // Corresponding destination corners on the 224x224 aligned crop canvas (TL, TR, BL)
     cv::Point2f dst_pts[3] = {
         {0.0f, 0.0f},
         {static_cast<float>(kLmInputSize), 0.0f},
         {0.0f, static_cast<float>(kLmInputSize)}
     };
 
-    // Solve 2x3 affine transform (rotation + scale + translation) and extract aligned crop
     cv::Mat affine = cv::getAffineTransform(src_pts, dst_pts);
     cv::Mat crop;
     cv::warpAffine(rgb_frame, crop, affine, cv::Size(kLmInputSize, kLmInputSize),
                    cv::INTER_LINEAR, cv::BORDER_CONSTANT, cv::Scalar(0, 0, 0));
 
-    // Normalize uint8 [0, 255] to float32 [0.0, 1.0]; newly allocated cv::Mat is contiguous for memcpy
+    if (dbg && dbg->capture_enabled) {
+        for (int i = 0; i < 3; ++i) {
+            dbg->src_pts[i] = src_pts[i];
+            dbg->dst_pts[i] = dst_pts[i];
+        }
+        dbg->affine_mat = affine.clone();
+        cv::cvtColor(crop, dbg->lm_input_224_bgr, cv::COLOR_RGB2BGR);
+    }
+
     cv::Mat float_crop;
     crop.convertTo(float_crop, CV_32FC3, 1.0 / 255.0);
 
-    // Copy 224 * 224 * 3 floats directly into the landmark interpreter's input tensor
     float* input_data = lm_interpreter_->typed_input_tensor<float>(0);
     std::memcpy(input_data, float_crop.ptr<float>(),
                 kLmInputSize * kLmInputSize * 3 * sizeof(float));
 
-    // Execute landmark inference
     if (lm_interpreter_->Invoke() != kTfLiteOk) {
         return false;
     }
 
-    // Retrieve outputs: 21 landmarks x (x, y, z) and hand presence probability
-    const float* raw_lms = lm_interpreter_->typed_output_tensor<float>(0);  // [1, 63]
-    const float* presence = lm_interpreter_->typed_output_tensor<float>(1); // [1, 1]
+    const float* raw_lms = lm_interpreter_->typed_output_tensor<float>(0);
+    const float* presence = lm_interpreter_->typed_output_tensor<float>(1);
 
-    // Enforce tracking confidence threshold; failure triggers palm re-detection in process()
     out_score = presence[0];
+    if (dbg && dbg->capture_enabled) {
+        dbg->lm_presence_score = out_score;
+    }
+
     if (out_score < tracking_con_) {
         return false;
     }
 
-    // Inverse 2x3 affine matrix (CV_64F) mapping 224x224 crop coordinates back to original frame pixels
     cv::Mat inv_affine = cv::getAffineTransform(dst_pts, src_pts);
     const double m00 = inv_affine.at<double>(0, 0);
     const double m01 = inv_affine.at<double>(0, 1);
@@ -548,7 +603,6 @@ bool HandTracker::predictLandmarks(const cv::Mat& rgb_frame, const Roi& roi,
     const double m11 = inv_affine.at<double>(1, 1);
     const double m12 = inv_affine.at<double>(1, 2);
 
-    // Scale auto-detection heuristic: handles models emitting normalized [0, 1] instead of [0, 224] coordinates
     float max_val = 0.0f;
     for (int i = 0; i < kNumLandmarks * 3; ++i) {
         max_val = std::max(max_val, std::abs(raw_lms[i]));
@@ -556,15 +610,27 @@ bool HandTracker::predictLandmarks(const cv::Mat& rgb_frame, const Roi& roi,
     float coord_scale = (max_val <= 2.0f) ? static_cast<float>(kLmInputSize) : 1.0f;
 
     out_lms.resize(kNumLandmarks);
+    if (dbg && dbg->capture_enabled) {
+        dbg->inv_affine_mat = inv_affine.clone();
+        dbg->lm_coord_scale = coord_scale;
+        dbg->lm_224.resize(kNumLandmarks);
+        dbg->lm_z_raw.resize(kNumLandmarks);
+        dbg->lm_orig_f.resize(kNumLandmarks);
+    }
+
     for (int i = 0; i < kNumLandmarks; ++i) {
-        // Scale 2D crop coordinates; ignore relative z depth at raw_lms[i * 3 + 2]
         double lx = static_cast<double>(raw_lms[i * 3] * coord_scale);
         double ly = static_cast<double>(raw_lms[i * 3 + 1] * coord_scale);
 
-        // Project back to original image pixel space
         float orig_x = static_cast<float>(m00 * lx + m01 * ly + m02);
         float orig_y = static_cast<float>(m10 * lx + m11 * ly + m12);
         out_lms[i] = cv::Point2f(orig_x, orig_y);
+
+        if (dbg && dbg->capture_enabled) {
+            dbg->lm_224[i] = cv::Point2f(static_cast<float>(lx), static_cast<float>(ly));
+            dbg->lm_z_raw[i] = raw_lms[i * 3 + 2];
+            dbg->lm_orig_f[i] = out_lms[i];
+        }
     }
 
     return true;
@@ -672,41 +738,74 @@ int HandTracker::countFingers(const std::vector<cv::Point>& lms,
  * @pre `!bgr_frame.empty()` in `CV_8UC3`; single-threaded access only (not thread-safe).
  * @post On `true`, `prev_roi_.valid == true` and `out_result.landmarks.size() == 21`.
  */
-bool HandTracker::process(const cv::Mat& bgr_frame, HandResult& out_result) {
-    // Convert BGR (V4L2/OpenCV capture order) to RGB expected by both TFLite models
+bool HandTracker::process(const cv::Mat& bgr_frame, HandResult& out_result, PipelineDebug* dbg) {
+    const bool capture = (dbg && dbg->capture_enabled);
+    if (capture) {
+        *dbg = PipelineDebug{};
+        dbg->capture_enabled = true;
+        dbg->orig_bgr = bgr_frame.clone();
+    }
+
     cv::Mat rgb_frame;
     cv::cvtColor(bgr_frame, rgb_frame, cv::COLOR_BGR2RGB);
 
-    // Stage 1: Reuse previous ROI if valid; otherwise run initial full-frame palm detection
+    const bool had_prev_roi = prev_roi_.valid;
     Roi roi = prev_roi_;
     if (!roi.valid) {
+        if (capture) {
+            dbg->used_detector = true;
+        }
         Detection det;
-        if (!detectPalm(rgb_frame, det)) {
+        if (!detectPalm(rgb_frame, det, dbg)) {
             return false;
+        }
+        if (capture) {
+            dbg->det_succeeded = true;
         }
         roi = detectionToRoi(det, rgb_frame.cols, rgb_frame.rows);
     }
 
-    // Stage 2: Infer 21 landmarks; if cached ROI tracking fails, fall back to palm re-detection
+    if (capture) {
+        dbg->active_roi = {roi.cx, roi.cy, roi.size, roi.rotation, roi.valid};
+    }
+
     std::vector<cv::Point2f> lms_f;
     float presence_score = 0.0f;
-    if (!predictLandmarks(rgb_frame, roi, lms_f, presence_score)) {
-        // Tracking lost the hand: invalidate cached ROI and retry full detection on current frame
+    if (!predictLandmarks(rgb_frame, roi, lms_f, presence_score, dbg)) {
+        if (capture && had_prev_roi) {
+            dbg->tracking_fallback = true;
+            dbg->failed_prev_roi = {prev_roi_.cx, prev_roi_.cy, prev_roi_.size, prev_roi_.rotation, prev_roi_.valid};
+            dbg->lm_failed_score = presence_score;
+        }
         prev_roi_.valid = false;
+        if (capture) {
+            dbg->used_detector = true;
+        }
         Detection det;
-        if (!detectPalm(rgb_frame, det)) {
+        if (!detectPalm(rgb_frame, det, dbg)) {
             return false;
         }
+        if (capture) {
+            dbg->det_succeeded = true;
+        }
         roi = detectionToRoi(det, rgb_frame.cols, rgb_frame.rows);
-        if (!predictLandmarks(rgb_frame, roi, lms_f, presence_score)) {
+        if (capture) {
+            dbg->active_roi = {roi.cx, roi.cy, roi.size, roi.rotation, roi.valid};
+        }
+        if (!predictLandmarks(rgb_frame, roi, lms_f, presence_score, dbg)) {
             return false;
         }
     }
 
-    // Stage 3: Update tracking ROI cache for the next frame from verified landmarks
-    prev_roi_ = landmarksToRoi(lms_f);
+    if (capture) {
+        dbg->lm_succeeded = true;
+    }
 
-    // Stage 4: Round floating-point landmark coordinates to integer pixels for external consumers
+    prev_roi_ = landmarksToRoi(lms_f);
+    if (capture) {
+        dbg->next_roi = {prev_roi_.cx, prev_roi_.cy, prev_roi_.size, prev_roi_.rotation, prev_roi_.valid};
+    }
+
     out_result.landmarks.resize(kNumLandmarks);
     for (int i = 0; i < kNumLandmarks; ++i) {
         out_result.landmarks[i] = cv::Point(
@@ -715,7 +814,11 @@ bool HandTracker::process(const cv::Mat& bgr_frame, HandResult& out_result) {
         );
     }
 
-    // Classify handedness and compute raised finger count for display output
     out_result.raised_fingers = countFingers(out_result.landmarks, out_result.hand_type, out_result.finger_mask);
+    if (capture) {
+        dbg->hand_type = out_result.hand_type;
+        dbg->finger_mask = out_result.finger_mask;
+        dbg->raised_fingers = out_result.raised_fingers;
+    }
     return true;
 }

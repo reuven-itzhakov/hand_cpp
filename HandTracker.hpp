@@ -22,6 +22,62 @@ struct HandResult {
     std::string finger_mask;          // "00000".."11111" (thumb, index, middle, ring, pinky)
 };
 
+struct RoiInfo {
+    float cx = 0.0f;
+    float cy = 0.0f;
+    float size = 0.0f;
+    float rotation = 0.0f;
+    bool valid = false;
+};
+
+struct DebugDetection {
+    float score = 0.0f;
+    float cx = 0.0f, cy = 0.0f, w = 0.0f, h = 0.0f;
+    cv::Point2f keypoints[7];
+    int anchor_idx = -1;
+    cv::Point2f anchor_192;
+};
+
+struct PipelineDebug {
+    bool capture_enabled = false;
+
+    cv::Mat orig_bgr;
+
+    bool used_detector = false;
+    bool tracking_fallback = false;
+    bool det_succeeded = false;
+    bool lm_succeeded = false;
+
+    float det_scale = 0.0f;
+    int det_new_w = 0, det_new_h = 0;
+    int det_pad_x = 0, det_pad_y = 0;
+    cv::Mat det_input_192_bgr;
+    std::vector<DebugDetection> det_candidates_192;
+    DebugDetection det_best_192;
+    DebugDetection det_best_orig;
+    int raw_candidates_count = 0;
+
+    RoiInfo failed_prev_roi;
+    RoiInfo active_roi;
+    RoiInfo next_roi;
+    cv::Point2f src_pts[3];
+    cv::Point2f dst_pts[3];
+    cv::Mat affine_mat;     // 2x3 (CV_64F): orig -> 224
+    cv::Mat inv_affine_mat; // 2x3 (CV_64F): 224 -> orig
+
+    cv::Mat lm_input_224_bgr;
+    float lm_presence_score = 0.0f;
+    float lm_failed_score = 0.0f;
+    float lm_coord_scale = 1.0f;
+    std::vector<cv::Point2f> lm_224;
+    std::vector<float> lm_z_raw;
+    std::vector<cv::Point2f> lm_orig_f;
+
+    std::string hand_type;
+    std::string finger_mask;
+    int raised_fingers = -1;
+};
+
 /**
  * @brief Two-stage TensorFlow Lite hand detection and tracking engine (MediaPipe models).
  *
@@ -76,8 +132,9 @@ public:
      * @post On `true`, `prev_roi_` is updated for the next frame and `out_result.landmarks`
      *       contains 21 points. On tracking loss followed by failed re-detection, `prev_roi_.valid` is `false`.
      */
-    bool process(const cv::Mat& bgr_frame, HandResult& out_result);
+    bool process(const cv::Mat& bgr_frame, HandResult& out_result, PipelineDebug* dbg = nullptr);
     void resetTracking() { prev_roi_.valid = false; }
+    bool hasPrevRoi() const noexcept { return prev_roi_.valid; }
     
 private:
     /**
@@ -120,7 +177,7 @@ private:
      * @param best_det  Output top-scoring detection in `rgb_frame` pixels after Weighted NMS.
      * @return `true` if inference succeeded and at least one anchor exceeded `detection_con_`.
      */
-    bool detectPalm(const cv::Mat& rgb_frame, Detection& best_det);
+    bool detectPalm(const cv::Mat& rgb_frame, Detection& best_det, PipelineDebug* dbg = nullptr);
 
     /**
      * @brief Converts a palm detection (box + keypoints) into an expanded, oriented ROI crop.
@@ -150,7 +207,8 @@ private:
      * @return `true` if inference succeeded and `out_score >= tracking_con_`.
      */
     bool predictLandmarks(const cv::Mat& rgb_frame, const Roi& roi,
-                          std::vector<cv::Point2f>& out_lms, float& out_score);
+                          std::vector<cv::Point2f>& out_lms, float& out_score,
+                          PipelineDebug* dbg = nullptr);
 
     /**
      * @brief Classifies handedness and counts raised fingers from 21 pixel landmarks.

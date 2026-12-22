@@ -1,36 +1,67 @@
 #include "HandTracker.hpp"
 #include "Max7219.hpp"
+#include "PipelineVisualizer.hpp"
 #include "SignalHandler.hpp"
-#include <sched.h>
-#include <chrono>
+
 #include <iostream>
+#include <sched.h>
+#include <string>
 #include <thread>
 
 namespace {
-// Reduced capture resolution lowers USB UVC bandwidth and YUYV-to-BGR CPU cost
-// without degrading inference accuracy (models operate at 192x192 and 224x224)
 constexpr int kCaptureWidth = 320;
 constexpr int kCaptureHeight = 240;
+constexpr int kDebounceFrames = 2;
 } // namespace
 
-/**
- * @brief Entry point for the Raspberry Pi hand-tracking and 7-segment SPI display pipeline.
- *
- * @par Architecture & Lifecycle Order:
- * 1. Constructs `SignalHandler` first so `SIGINT`/`SIGTERM` interception outlives all hardware handles.
- * 2. Initializes `HandTracker` (TFLite palm + landmark models, 4 threads) and `Max7219` (`/dev/spidev0.0`).
- * 3. Opens `/dev/video0` via V4L2 in `320x240` `YUYV` mode and loops until signal termination.
- * 4. Measures per-frame capture + inference latency, debounces display/console updates via `last_state`,
- *    and exits cleanly via RAII teardown (`~VideoCapture`, `~Max7219`, `~SignalHandler`).
- *
- * @return `0` on graceful signal-driven termination, `1` if camera open fails or a fatal exception is thrown.
- *
- * @pre Working directory contains `"hand_detector.tflite"` and `"hand_landmarks_detector.tflite"`;
- *      `/dev/video0` and `/dev/spidev0.0` are accessible to the calling user.
- * @post All hardware devices are released and MAX7219 LEDs are blanked/shut down prior to process exit.
- */
-int main() {
+int main(int argc, char* argv[]) {
+    std::string image_path;
+    std::string out_dir = "flow_output";
+    int save_every = 30;
+    int max_snapshots = 12;
+
+    for (int i = 1; i < argc; ++i) {
+        std::string arg = argv[i];
+        if (arg == "--image" && i + 1 < argc) {
+            image_path = argv[++i];
+        } else if (arg == "--out" && i + 1 < argc) {
+            out_dir = argv[++i];
+        } else if (arg == "--every" && i + 1 < argc) {
+            save_every = std::stoi(argv[++i]);
+        } else if (arg == "--max" && i + 1 < argc) {
+            max_snapshots = std::stoi(argv[++i]);
+        }
+    }
+
     try {
+        // Single-image mode: generate full flow for a specific image file
+        if (!image_path.empty()) {
+            HandTracker tracker("hand_detector.tflite", "hand_landmarks_detector.tflite", 0.65f, 0.50f, 1);
+            cv::Mat img = cv::imread(image_path);
+            if (img.empty()) {
+                std::cerr << "ERROR: Failed to load image: " << image_path << "\n";
+                return 1;
+            }
+            tracker.resetTracking();
+            PipelineDebug dbg;
+            dbg.capture_enabled = true;
+            HandResult result;
+            bool detected = tracker.process(img, result, &dbg);
+            std::string dir = savePipelineSnapshot(out_dir, detected ? "image_ok" : "image_fail", 0, dbg);
+            if (!dir.empty()) {
+                std::cout << "Saved flow snapshot to: " << dir << "\n";
+            }
+            if (detected) {
+                std::cout << "Hand: " << result.hand_type
+                          << " | Count: " << result.raised_fingers
+                          << " | Mask: " << result.finger_mask << "\n";
+            } else {
+                std::cout << "No hand detected in image (saved partial flow for inspection).\n";
+            }
+            return 0;
+        }
+
+        // Live camera mode
         cpu_set_t cpuset;
         CPU_ZERO(&cpuset);
         CPU_SET(3, &cpuset);
@@ -38,20 +69,14 @@ int main() {
             std::cerr << "Warning: Failed to set CPU affinity\n";
         }
 
-        // Install POSIX SIGINT/SIGTERM handlers first so destruction restores them last (LIFO RAII order)
         SignalHandler signal_handler;
-
-        // Load TFLite models from CWD (thresholds: 0.65 palm detection, 0.50 landmark tracking, 4 CPU threads)
         HandTracker tracker("hand_detector.tflite", "hand_landmarks_detector.tflite", 0.65f, 0.50f, 1);
-        // Open SPI display at 1 MHz and show '-' idle indicator before camera stream starts
         Max7219 display("/dev/spidev0.0", 1000000);
         display.showDash();
 
-        // Open /dev/video0 explicitly through Linux V4L2 backend to ensure deterministic UVC negotiation
         cv::VideoCapture cap(0, cv::CAP_V4L2);
         cap.set(cv::CAP_PROP_FRAME_WIDTH, kCaptureWidth);
         cap.set(cv::CAP_PROP_FRAME_HEIGHT, kCaptureHeight);
-        // Request uncompressed YUYV (4:2:2) to avoid MJPEG decoding overhead on embedded CPU
         cap.set(cv::CAP_PROP_FOURCC, cv::VideoWriter::fourcc('Y', 'U', 'Y', 'V'));
 
         if (!cap.isOpened()) {
@@ -59,23 +84,24 @@ int main() {
             return 1;
         }
 
-        std::cout << "Starting C++ camera detection (" << kCaptureWidth << "x" << kCaptureHeight
-                  << ") + MAX7219 SPI display... (Press Ctrl+C to exit)\n";
+        std::cout << "Flow visualization started (" << kCaptureWidth << "x" << kCaptureHeight
+                  << ", out: " << out_dir << ", every: " << save_every
+                  << ", max: " << max_snapshots << "). Press Ctrl+C to exit.\n";
 
         cv::Mat frame;
         HandResult result;
-        int displayed_state = -2;   // המצב שמוצג כרגע על ה-MAX7219
-        int candidate_state = -2;   // המצב שנמדד בפריים הנוכחי
-        int stable_frames = 0;      // מונה פריימים רצופים עם אותו מצב
-        constexpr int kDebounceFrames = 2;
+        int displayed_state = -2;
+        int candidate_state = -2;
+        int stable_frames = 0;
+
+        size_t frame_idx = 0;
+        int saved_count = 0;
+        bool saved_first_detect = false;
+        bool saved_first_track = false;
+        bool saved_first_fallback = false;
 
         while (signal_handler.shouldRun()) {
-            // Use monotonic steady_clock so system wall-clock/NTP adjustments do not skew latency
-            auto t0 = std::chrono::steady_clock::now();
-
-            // Blocking V4L2 read returns false/empty either on camera error or EINTR from SignalHandler
             if (!cap.read(frame) || frame.empty()) {
-                // Exit immediately without logging an error or sleeping if interrupted by SIGINT/SIGTERM
                 if (!signal_handler.shouldRun()) {
                     break;
                 }
@@ -83,18 +109,45 @@ int main() {
                 std::this_thread::sleep_for(std::chrono::milliseconds(200));
                 continue;
             }
-            auto t1 = std::chrono::steady_clock::now();
 
-            // Run two-stage palm detection / ROI landmark tracking on the captured BGR frame
-            bool detected = tracker.process(frame, result);
+            const bool was_tracking = tracker.hasPrevRoi();
+            const bool want_event = (!saved_first_detect && !was_tracking) ||
+                                    (!saved_first_track && was_tracking) ||
+                                    (!saved_first_fallback && was_tracking);
+            const bool want_periodic = (save_every > 0) &&
+                                       (frame_idx % static_cast<size_t>(save_every) == 0);
+
+            PipelineDebug dbg;
+            dbg.capture_enabled = (saved_count < max_snapshots) && (want_event || want_periodic);
+
+            bool detected = tracker.process(frame, result, &dbg);
             int current_state = detected ? result.raised_fingers : -1;
 
-            // Compute capture + inference duration in ms and instantaneous throughput in FPS (guard 0-div)
-            auto t2 = std::chrono::steady_clock::now();
-            double cap_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-            double proc_ms = std::chrono::duration<double, std::milli>(t2 - t1).count();
-            double latency_ms = std::chrono::duration<double, std::milli>(t2 - t0).count();
-            double fps = (latency_ms > 0.0) ? (1000.0 / latency_ms) : 0.0;
+            if (detected && dbg.capture_enabled) {
+                std::string tag;
+                if (dbg.tracking_fallback && !saved_first_fallback) {
+                    tag = "fallback";
+                    saved_first_fallback = true;
+                } else if (dbg.used_detector && !saved_first_detect) {
+                    tag = "detect";
+                    saved_first_detect = true;
+                } else if (!dbg.used_detector && !saved_first_track) {
+                    tag = "track";
+                    saved_first_track = true;
+                } else if (want_periodic) {
+                    tag = dbg.tracking_fallback ? "periodic_fallback"
+                        : (dbg.used_detector ? "periodic_detect" : "periodic_track");
+                }
+
+                if (!tag.empty()) {
+                    std::string dir = savePipelineSnapshot(out_dir, tag, frame_idx, dbg);
+                    if (!dir.empty()) {
+                        saved_count++;
+                        std::cout << "[" << saved_count << "/" << max_snapshots
+                                  << "] Saved " << tag << " flow -> " << dir << "\n";
+                    }
+                }
+            }
 
             if (current_state == candidate_state) {
                 stable_frames++;
@@ -106,24 +159,16 @@ int main() {
             if (stable_frames >= kDebounceFrames && candidate_state != displayed_state) {
                 displayed_state = candidate_state;
                 if (displayed_state >= 0) {
-                    std::cout << "Hand: " << result.hand_type
-                              << " | Number of raised fingers: " << displayed_state
-                              << " | OverAll: " << static_cast<int>(latency_ms) << " ms"
-                              << " | Process: " << static_cast<int>(proc_ms) << " ms"
-                              << " | Capture: " << static_cast<int>(cap_ms) << " ms"
-                              << " (" << static_cast<int>(fps) << " FPS)\n";
                     display.showDigit(displayed_state);
                 } else {
-                    std::cout << "No hand detected"
-                              << " | Latency: " << static_cast<int>(latency_ms) << " ms"
-                              << " (" << static_cast<int>(fps) << " FPS)\n";
                     display.showDash();
                 }
             }
+
+            frame_idx++;
         }
 
         std::cout << "\nTerminating gracefully (Signal " << signal_handler.receivedSignal() << ")...\n";
-        // Release V4L2 device explicitly before display/signal RAII destructors run
         cap.release();
     } catch (const std::exception& ex) {
         std::cerr << "Fatal exception: " << ex.what() << "\n";

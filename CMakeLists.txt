@@ -12,6 +12,7 @@ add_executable(hand_detection
     HandTracker.cpp
     Max7219.cpp
     SignalHandler.cpp
+    PipelineVisualizer.cpp
 )
 
 target_compile_options(hand_detection PRIVATE -O3 -Wall -Wextra)
