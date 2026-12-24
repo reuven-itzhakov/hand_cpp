@@ -31,18 +31,20 @@ constexpr int kCaptureHeight = 480;
  */
 int main() {
     try {
+        /*
         cpu_set_t cpuset;
         CPU_ZERO(&cpuset);
         CPU_SET(3, &cpuset);
         if (sched_setaffinity(0, sizeof(cpu_set_t), &cpuset) != 0) {
             std::cerr << "Warning: Failed to set CPU affinity\n";
         }
+        */
 
         // Install POSIX SIGINT/SIGTERM handlers first so destruction restores them last (LIFO RAII order)
         SignalHandler signal_handler;
 
         // Load TFLite models from CWD (thresholds: 0.65 palm detection, 0.50 landmark tracking, 4 CPU threads)
-        HandTracker tracker("hand_detector.tflite", "hand_landmarks_detector.tflite", 0.65f, 0.50f, 1);
+        HandTracker tracker("hand_detector.tflite", "hand_landmarks_detector.tflite", 0.65f, 0.50f, 2);
         // Open SPI display at 1 MHz and show '-' idle indicator before camera stream starts
         Max7219 display("/dev/spidev0.0", 1000000);
         display.showDash();
