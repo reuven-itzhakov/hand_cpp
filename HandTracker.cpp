@@ -573,44 +573,52 @@ bool HandTracker::predictLandmarks(const cv::Mat& rgb_frame, const Roi& roi,
 /**
  * @brief Classifies handedness and counts raised fingers from 21 integer pixel landmarks.
  *
- * Heuristic rules (assuming an approximately upright palm facing the camera):
- * - Handedness: `lms[5].x > lms[17].x` (index MCP right of pinky MCP) -> `"Right"`, else `"Left"`.
- * - Thumb: for `"Right"`, tip (4) is right of IP (3); for `"Left"`, tip (4) is left of IP (3).
- * - Remaining 4 fingers: tip (`8, 12, 16, 20`) is above or level with PIP (`6, 10, 14, 18`), i.e., `tip.y <= pip.y`.
+ * Uses a 2D rotation-invariant local palm coordinate frame:
+ * - Longitudinal unit axis `u`: wrist (0) toward the centroid of index/middle/ring MCP joints (5, 9, 13).
+ * - Handedness: sign of the 2D cross product `(lms[5] - lms[0]) x (lms[17] - lms[0])`;
+ *   negative maps to `"Right"`, otherwise `"Left"`.
+ * - Perpendicular outward unit vector `p`: rotated from `u` to point from the pinky side toward the thumb side.
+ * - Thumb: extended if tip (4) projects past IP joint (3) along `p` by more than `max(4 px, 0.15 * palm_w)`
+ *   AND tip (4) is more than 5% farther from pinky MCP (17) than IP joint (3).
+ * - Remaining 4 fingers: raised if tip (`8, 12, 16, 20`) is at or ahead of PIP (`6, 10, 14, 18`) along `u`.
  *
  * @param lms           Vector of 21 integer pixel landmarks (`lms.size() >= 21`) in image space (Y down).
  * @param out_hand_type Output string assigned `"Right"` or `"Left"`.
+ * @param out_mask      Output 5-character bitmask `"00000"`..`"11111"` (thumb, index, middle, ring, pinky).
  * @return Raised finger count in [0, 5].
  *
- * @note Heuristic limitation: assumes an upright, non-mirrored view; rotating the hand 180 deg
- *       or flipping between palm and dorsum reverses the horizontal/vertical comparisons.
+ * @note Orientation caveat: robust to 2D in-plane rotation, but flipping between palm and back of the hand
+ *       (or mirroring the image) inverts the cross-product sign and swaps `"Right"`/`"Left"`.
  */
 int HandTracker::countFingers(const std::vector<cv::Point>& lms,
                               std::string& out_hand_type,
                               std::string& out_mask) const {
+    // Initialize all 5 finger flags (thumb, index, middle, ring, pinky) to lowered ('0')
     out_mask = "00000";
 
-    // ציר אורך מקומי של כף היד: משורש כף היד (0) למרכז מפרקי 5, 9, 13
+    // Local longitudinal palm axis: from the wrist (0) to the centroid of MCP joints 5, 9, and 13
     float palm_top_x = (lms[5].x + lms[9].x + lms[13].x) / 3.0f;
     float palm_top_y = (lms[5].y + lms[9].y + lms[13].y) / 3.0f;
     float ax = palm_top_x - static_cast<float>(lms[0].x);
     float ay = palm_top_y - static_cast<float>(lms[0].y);
     float axis_len = std::hypot(ax, ay);
 
+    // Palm width measured between index MCP (5) and pinky MCP (17) for scale-adaptive thresholds
     float palm_dx = static_cast<float>(lms[5].x - lms[17].x);
     float palm_dy = static_cast<float>(lms[5].y - lms[17].y);
     float palm_w = std::hypot(palm_dx, palm_dy);
 
+    // Guard against degenerate/collapsed landmarks to prevent division by zero
     if (axis_len < 1e-4f || palm_w < 1e-4f) {
         out_hand_type = "Left";
         return 0;
     }
 
-    // וקטור יחידה כלפי מעלה לאורך כף היד
+    // Unit vector pointing upward along the palm axis (wrist toward knuckles)
     float ux = ax / axis_len;
     float uy = ay / axis_len;
 
-    // זיהוי יד ימין/שמאל עמיד לסיבוב דו-ממדי באמצעות מכפלה וקטורית (v5 x v17)
+    // 2D rotation-invariant handedness classification using the 2D cross product (v5 x v17)
     float v5x = static_cast<float>(lms[5].x - lms[0].x);
     float v5y = static_cast<float>(lms[5].y - lms[0].y);
     float v17x = static_cast<float>(lms[17].x - lms[0].x);
@@ -619,13 +627,13 @@ int HandTracker::countFingers(const std::vector<cv::Point>& lms,
     bool is_right = (cross < 0.0f);
     out_hand_type = is_right ? "Right" : "Left";
 
-    // וקטור יחידה ניצב המצביע מצד הזרת החוצה לכיוון האגודל
+    // Perpendicular unit vector pointing outward from the pinky side toward the thumb side
     float px = is_right ? -uy : uy;
     float py = is_right ? ux : -ux;
 
     int count = 0;
 
-    // בדיקת אגודל: היטל מקומי החוצה + מרחק אוקלידי גדול יותר מבסיס הזרת (17)
+    // Thumb check: outward projection along p exceeds margin AND tip (4) is farther from pinky MCP (17) than IP (3)
     float thumb_out = static_cast<float>(lms[4].x - lms[3].x) * px +
                       static_cast<float>(lms[4].y - lms[3].y) * py;
     float thumb_margin = std::max(4.0f, palm_w * 0.15f);
@@ -640,11 +648,12 @@ int HandTracker::countFingers(const std::vector<cv::Point>& lms,
         count++;
     }
 
-    // בדיקת 4 האצבעות האחרות לאורך הציר המקומי u (עמיד לסיבוב היד)
+    // Check the remaining 4 fingers (index, middle, ring, pinky) along the local palm axis u (rotation-invariant)
     const int pip_indices[4] = {6, 10, 14, 18};
     const int tip_indices[4] = {8, 12, 16, 20};
 
     for (int i = 0; i < 4; ++i) {
+        // Project (tip - PIP) onto u; non-negative means the fingertip is extended along the palm axis
         float du = static_cast<float>(lms[tip_indices[i]].x - lms[pip_indices[i]].x) * ux +
                    static_cast<float>(lms[tip_indices[i]].y - lms[pip_indices[i]].y) * uy;
         if (du >= 0.0f) {
@@ -715,7 +724,7 @@ bool HandTracker::process(const cv::Mat& bgr_frame, HandResult& out_result) {
         );
     }
 
-    // Classify handedness and compute raised finger count for display output
+    // Classify handedness, compute raised finger count, and populate finger bitmask for output
     out_result.raised_fingers = countFingers(out_result.landmarks, out_result.hand_type, out_result.finger_mask);
     return true;
 }

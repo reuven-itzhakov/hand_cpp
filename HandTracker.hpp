@@ -17,7 +17,7 @@
  */
 struct HandResult {
     std::vector<cv::Point> landmarks; // 21 MediaPipe hand landmarks (indices 0..20) in original frame pixels
-    std::string hand_type;            // Estimated handedness: "Right" or "Left" (assumes upright hand)
+    std::string hand_type;            // Estimated handedness: "Right" or "Left" (2D cross product; depends on palm vs. back / mirroring)
     int raised_fingers = 0;           // Count of raised fingers in [0, 5]
     std::string finger_mask;          // "00000".."11111" (thumb, index, middle, ring, pinky)
 };
@@ -77,7 +77,6 @@ public:
      *       contains 21 points. On tracking loss followed by failed re-detection, `prev_roi_.valid` is `false`.
      */
     bool process(const cv::Mat& bgr_frame, HandResult& out_result);
-    void resetTracking() { prev_roi_.valid = false; }
     
 private:
     /**
@@ -155,8 +154,12 @@ private:
     /**
      * @brief Classifies handedness and counts raised fingers from 21 pixel landmarks.
      *
-     * @param lms           Vector of 21 integer pixel landmarks (`lms.size() >= 21`) for an upright hand.
+     * Uses a 2D rotation-invariant local palm coordinate frame derived from the wrist (0)
+     * and MCP joints (5, 9, 13, 17).
+     *
+     * @param lms           Vector of 21 integer pixel landmarks (`lms.size() >= 21`).
      * @param out_hand_type Output string set to `"Right"` or `"Left"`.
+     * @param out_mask      Output 5-character mask `"00000"`..`"11111"` (thumb, index, middle, ring, pinky).
      * @return Number of raised fingers in [0, 5].
      */
     int countFingers(const std::vector<cv::Point>& lms,
