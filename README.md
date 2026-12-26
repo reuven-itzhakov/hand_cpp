@@ -19,7 +19,7 @@ From the project root directory, create a `build` directory (if it doesn't alrea
 mkdir -p build
 cd build
 cmake -DCMAKE_TOOLCHAIN_FILE=<path-to-buildroot>/output/host/share/buildroot/toolchainfile.cmake ..
-make -j$(nproc)
+cmake --build .
 ```
 
 For convenience, you can set an environment variable first:
@@ -27,7 +27,7 @@ For convenience, you can set an environment variable first:
 ```bash
 export BUILDROOT_DIR=/path/to/your/buildroot
 cmake -DCMAKE_TOOLCHAIN_FILE="$BUILDROOT_DIR/output/host/share/buildroot/toolchainfile.cmake" ..
-make -j$(nproc)
+cmake --build .
 ```
 
 After a successful build, the compiled binary will be located at `build/hand_detection`.
